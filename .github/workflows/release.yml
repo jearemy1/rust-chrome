@@ -1,0 +1,37 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Run tests
+        run: cargo test --release --locked
+      - name: Prepare public download assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item target\release\rust-chrome.exe dist\rust-chrome-win-x64.exe -Force
+          $hash = (Get-FileHash dist\rust-chrome-win-x64.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  rust-chrome-win-x64.exe" | Out-File -Encoding ascii dist\rust-chrome-win-x64.sha256
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name == 'main' && 'v0.1.0' || github.ref_name }}
+          files: |
+            dist/rust-chrome-win-x64.exe
+            dist/rust-chrome-win-x64.sha256

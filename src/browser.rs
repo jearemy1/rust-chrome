@@ -10,7 +10,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::{Fullscreen, Theme as WinitTheme, Window, WindowId};
+use winit::window::{Fullscreen, Icon, Theme as WinitTheme, Window, WindowId};
 use wry::dpi::{LogicalPosition, LogicalSize as WrySize};
 use wry::http::Request as HttpRequest;
 #[cfg(target_os = "windows")]
@@ -39,22 +39,23 @@ use crate::pages::{
 use crate::pages::HOTKEY_JS;
 use crate::qr::qr_svg;
 use crate::security::{
-    Sec, assess, encode_query, google_search_url, host_of, is_nav_url, lens_url, normalize_with,
+    Sec, assess, encode_query, host_of, is_nav_url, lens_url, normalize_with,
     omnibox_rank, safe_title, sanitize_bookmark_url, sanitize_home_url,
-    sanitize_search_url, threat, translate_label, translate_url_to, trunc_label,
+    sanitize_search_url, search_engine_name, search_url_with, threat, translate_label,
+    translate_url_to, trunc_label,
 };
 use crate::storage::{
     Bookmark, DownloadEntry, DownloadStatus, FilterListEntry, HistoryEntry, MAX_CLOSED_TABS,
     MAX_DOWNLOADS, MAX_PROFILES, MAX_SESSION_TABS, NtpShortcut, PermissionState, Profile,
     ReorderableTab, SessionState, SessionTab, Settings, SitePermissions, StartupMode, TabGroup,
-    clear_range_cutoff_secs, data_dir_for, export_netscape_bookmarks_html, extensions_dir_for,
-    filters_dir_for, history_day_bucket_with_offset, is_dangerous_download,
+    clear_range_cutoff_secs, data_dir_for, doh_mode_and_template, export_netscape_bookmarks_html,
+    extensions_dir_for, filters_dir_for, history_day_bucket_with_offset, is_dangerous_download,
     is_restorable_closed_url, legacy_history_file, load_json, load_profile_json,
     normalize_loaded_downloads, normalize_permission_host, normalize_top_site_host,
     parse_netscape_bookmarks_html, prune_history_for_range, reorder_tab, sanitize_bookmark_folder,
-    sanitize_filter_filename, sanitize_language, sanitize_name, sanitize_sleep_timeout,
-    save_json, save_profile_json, tab_eligible_for_auto_sleep, unique_download_path,
-    unix_now_secs,
+    sanitize_doh_provider, sanitize_filter_filename, sanitize_language, sanitize_name,
+    sanitize_sleep_timeout, save_json, save_profile_json, tab_eligible_for_auto_sleep,
+    unique_download_path, unix_now_secs,
 };
 use crate::theme::{
     THEME_PRESETS, ThemePalette, compute_palette, sanitize_theme_color, sanitize_theme_name,
@@ -527,6 +528,7 @@ pub struct App {
     downloads_location: Arc<Mutex<String>>,
     ask_dl_location: Arc<AtomicBool>,
     language_shared: Arc<Mutex<String>>,
+    search_url_shared: Arc<Mutex<String>>,
     env_hw_accel: bool,
     env_language: String,
     chrome_ua: Option<String>,
@@ -570,6 +572,7 @@ struct TabEnv {
     downloads_location: Arc<Mutex<String>>,
     ask_dl_location: Arc<AtomicBool>,
     language_shared: Arc<Mutex<String>>,
+    search_url_shared: Arc<Mutex<String>>,
     internal: Arc<Mutex<InternalState>>,
     next_dl_id: Arc<AtomicU64>,
     pending_dls: Arc<Mutex<HashMap<String, VecDeque<u64>>>>,
@@ -603,6 +606,7 @@ impl Default for App {
         let downloads_location = Arc::new(Mutex::new(settings.downloads_location.clone()));
         let ask_dl_location = Arc::new(AtomicBool::new(settings.ask_download_location));
         let language_shared = Arc::new(Mutex::new(settings.language.clone()));
+        let search_url_shared = Arc::new(Mutex::new(settings.search_url.clone()));
         let adblock_flag = Arc::new(AtomicBool::new(settings.adblock));
         let gpc_flag = Arc::new(AtomicBool::new(settings.send_gpc));
         let third_party_flag = Arc::new(AtomicBool::new(settings.block_third_party_trackers));
@@ -660,6 +664,7 @@ impl Default for App {
             downloads_location,
             ask_dl_location,
             language_shared,
+            search_url_shared,
             env_hw_accel,
             env_language,
             chrome_ua: None,
@@ -715,12 +720,23 @@ impl App {
         if incognito {
             if self.incognito_ctx.is_none() {
                 let dir = std::env::temp_dir().join("rust-chrome-incognito");
+                sync_webview_doh_local_state(
+                    &dir,
+                    self.settings.secure_dns,
+                    &self.settings.secure_dns_provider,
+                );
                 self.incognito_ctx = Some(WebContext::new(Some(dir)));
             }
             self.incognito_ctx.as_mut().unwrap()
         } else {
             if self.normal_ctx.is_none() {
-                self.normal_ctx = Some(WebContext::new(Some(data_dir_for(&self.active_profile))));
+                let dir = data_dir_for(&self.active_profile);
+                sync_webview_doh_local_state(
+                    &dir,
+                    self.settings.secure_dns,
+                    &self.settings.secure_dns_provider,
+                );
+                self.normal_ctx = Some(WebContext::new(Some(dir)));
             }
             self.normal_ctx.as_mut().unwrap()
         }
@@ -1379,6 +1395,7 @@ impl App {
             downloads_location: self.downloads_location.clone(),
             ask_dl_location: self.ask_dl_location.clone(),
             language_shared: self.language_shared.clone(),
+            search_url_shared: self.search_url_shared.clone(),
             internal: self.internal.clone(),
             next_dl_id: self.next_dl_id.clone(),
             pending_dls: self.pending_dls.clone(),
@@ -1396,14 +1413,13 @@ impl App {
         let env = self.tab_env()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let incognito = env.incognito;
-        let win_empty = self.win().is_none_or(|w| w.tabs.is_empty());
-        let use_start = target_url.is_none() && (win_empty || self.start_pending);
+        let use_start = target_url.is_none();
         let init_exts_now = !incognito && self.normal_ctx.is_none();
 
         let raw_req = target_url
             .filter(|u| !u.trim().is_empty())
             .map(|u| normalize_with(&self.settings.search_url, u))
-            .unwrap_or_else(|| self.settings.home.clone());
+            .unwrap_or_else(|| "rustchrome://newtab".into());
         let requested = if is_nav_url(&raw_req) {
             raw_req
         } else {
@@ -2042,6 +2058,9 @@ impl App {
         if let Ok(mut lang) = self.language_shared.lock() {
             *lang = self.settings.language.clone();
         }
+        if let Ok(mut su) = self.search_url_shared.lock() {
+            *su = self.settings.search_url.clone();
+        }
         if let Ok(mut map) = self.pending_dls.lock() {
             map.clear();
         }
@@ -2505,7 +2524,10 @@ impl App {
                 "title": if is_direct_url {
                     format!("Open {trimmed}")
                 } else {
-                    format!("Search Google for \"{trimmed}\"")
+                    format!(
+                        "Search {} for \"{trimmed}\"",
+                        search_engine_name(&self.settings.search_url)
+                    )
                 },
                 "url": nav_target,
             }));
@@ -2664,6 +2686,7 @@ impl App {
         };
         let attrs = Window::default_attributes()
             .with_title(title)
+            .with_window_icon(load_window_icon())
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_min_inner_size(LogicalSize::new(760.0, 480.0))
             .with_theme(Some(if pal.dark {
@@ -3244,8 +3267,9 @@ impl ApplicationHandler<Cmd> for App {
                 return;
             }
             Cmd::NewTabInGroup(group) => {
-                let home = self.settings.home.clone();
-                if let Some(new_id) = self.open_tab(event_loop, Some(&home), false, None) {
+                if let Some(new_id) =
+                    self.open_tab(event_loop, Some("rustchrome://newtab"), false, None)
+                {
                     if let Some(w) = self.win_mut() {
                         let target_slot = w
                             .tabs
@@ -3960,6 +3984,42 @@ impl ApplicationHandler<Cmd> for App {
                 self.refresh_route_pages("rustchrome://settings");
                 return;
             }
+            Cmd::ToggleSecureDns => {
+                self.settings.secure_dns = !self.settings.secure_dns;
+                sync_webview_doh_local_state(
+                    &data_dir_for(&self.active_profile),
+                    self.settings.secure_dns,
+                    &self.settings.secure_dns_provider,
+                );
+                self.persist_settings();
+                self.chrome_sync_status = if self.settings.secure_dns {
+                    format!(
+                        "Secure DNS (DoH: {}) saved — restart rust-chrome to apply to active network processes.",
+                        self.settings.secure_dns_provider
+                    )
+                } else {
+                    "Secure DNS disabled — restart rust-chrome to apply to active network processes.".into()
+                };
+                self.sync_internal_state();
+                self.refresh_route_pages("rustchrome://settings");
+                return;
+            }
+            Cmd::SetSecureDnsProvider(raw) => {
+                let clean = sanitize_doh_provider(&raw);
+                self.settings.secure_dns_provider = clean.clone();
+                sync_webview_doh_local_state(
+                    &data_dir_for(&self.active_profile),
+                    self.settings.secure_dns,
+                    &clean,
+                );
+                self.persist_settings();
+                self.chrome_sync_status = format!(
+                    "Secure DNS provider set to {clean} — restart rust-chrome to apply to active network processes."
+                );
+                self.sync_internal_state();
+                self.refresh_route_pages("rustchrome://settings");
+                return;
+            }
             Cmd::PickFilterList => {
                 if !self.is_incognito()
                     && let Some(proxy) = self.proxy.clone()
@@ -4231,10 +4291,16 @@ impl ApplicationHandler<Cmd> for App {
             }
             Cmd::SetSearch(u) => {
                 if let Some(clean) = sanitize_search_url(&u) {
-                    self.settings.search_url = clean;
+                    self.settings.search_url = clean.clone();
+                    self.settings.custom_search_override = true;
+                    if let Ok(mut su) = self.search_url_shared.lock() {
+                        *su = clean;
+                    }
                     self.persist_settings();
                     self.sync_internal_state();
-                    self.sync_ui();
+                    self.sync_all_ui();
+                    self.refresh_route_pages("rustchrome://newtab");
+                    self.refresh_route_pages("rustchrome://settings");
                 }
                 return;
             }
@@ -4611,12 +4677,21 @@ impl ApplicationHandler<Cmd> for App {
                             settings_changed = true;
                         }
                     }
-                    if let Some(s) = data.search_url
+                    if (data.force_apply_prefs || !self.settings.custom_search_override)
+                        && let Some(s) = data.search_url
                         && let Some(clean) = sanitize_search_url(&s)
-                        && self.settings.search_url != clean
                     {
-                        self.settings.search_url = clean;
-                        settings_changed = true;
+                        if self.settings.search_url != clean {
+                            self.settings.search_url = clean.clone();
+                            settings_changed = true;
+                        }
+                        if data.force_apply_prefs && self.settings.custom_search_override {
+                            self.settings.custom_search_override = false;
+                            settings_changed = true;
+                        }
+                        if let Ok(mut su) = self.search_url_shared.lock() {
+                            *su = clean;
+                        }
                     }
                     if let Some(h) = data.home
                         && self.settings.home != h
@@ -4711,6 +4786,23 @@ impl ApplicationHandler<Cmd> for App {
                 if let Some(id) = self.win().map(|w| w.active) {
                     self.navigate_internal(id, "shortcuts");
                 }
+                return;
+            }
+            Cmd::CreateDesktopShortcut => {
+                match std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|p| create_desktop_shortcut_for_exe(&p))
+                {
+                    Ok(lnk) => {
+                        self.chrome_sync_status =
+                            format!("Desktop shortcut created: {}", lnk.display());
+                    }
+                    Err(e) => {
+                        self.chrome_sync_status = format!("Desktop shortcut failed: {e}");
+                    }
+                }
+                self.sync_internal_state();
+                self.refresh_route_pages("rustchrome://settings");
                 return;
             }
             Cmd::Tasks => {
@@ -7908,7 +8000,12 @@ fn build_tab_from_env(
         attach_tab_audio_and_errors(&wv, id, env.proxy.clone());
         attach_favicon_handler(&wv, id, env.proxy.clone());
         attach_status_bar(&wv, id, env.proxy.clone());
-        attach_context_menu(&wv, env.proxy.clone(), env.language_shared);
+        attach_context_menu(
+            &wv,
+            env.proxy.clone(),
+            env.language_shared,
+            env.search_url_shared,
+        );
         attach_permission_handler(&wv, env.site_permissions);
         attach_download_tracker(&wv, dl_track_path, dl_track_url, p_dl_prog);
         attach_subresource_adblock(
@@ -8644,7 +8741,12 @@ fn attach_tab_audio_and_errors(wv: &WebView, tab_id: u64, proxy: EventLoopProxy<
 /// Chrome ships on top of it, as recorded in `rea-notes/context-menu.md`:
 /// "Open link in incognito window", "Search image with Google",
 /// `Search Google for "<selection>"` and "Translate to Indonesian".
-fn attach_context_menu(wv: &WebView, proxy: EventLoopProxy<Cmd>, language: Arc<Mutex<String>>) {
+fn attach_context_menu(
+    wv: &WebView,
+    proxy: EventLoopProxy<Cmd>,
+    language: Arc<Mutex<String>>,
+    search_url: Arc<Mutex<String>>,
+) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR,
         COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND, COREWEBVIEW2_CONTEXT_MENU_TARGET_KIND_IMAGE,
@@ -8717,9 +8819,14 @@ fn attach_context_menu(wv: &WebView, proxy: EventLoopProxy<Cmd>, language: Arc<M
                     ));
                 }
                 if !sel.trim().is_empty() {
+                    let search_tmpl = search_url
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_else(|_| "https://www.google.com/search?q={}".into());
+                    let eng = search_engine_name(&search_tmpl);
                     pending.push((
-                        format!("Search Google for \"{}\"", trunc_label(&sel, 32)),
-                        Cmd::OpenUrlNewTab(google_search_url(&sel)),
+                        format!("Search {eng} for \"{}\"", trunc_label(&sel, 32)),
+                        Cmd::OpenUrlNewTab(search_url_with(&search_tmpl, &sel)),
                     ));
                 }
                 let page_web = page.starts_with("http://") || page.starts_with("https://");
@@ -9899,6 +10006,89 @@ fn read_clipboard_text_win32() -> Option<String> {
         })();
         let _ = CloseClipboard();
         result
+    }
+}
+
+fn sync_webview_doh_local_state(user_data_dir: &Path, enabled: bool, provider: &str) {
+    let eb_dir = user_data_dir.join("EBWebView");
+    if std::fs::create_dir_all(&eb_dir).is_err() {
+        return;
+    }
+    let state_path = eb_dir.join("Local State");
+    let mut root: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let (mode, tmpl) = doh_mode_and_template(enabled, provider);
+    let doh_obj = if tmpl.is_empty() {
+        serde_json::json!({ "mode": mode })
+    } else {
+        serde_json::json!({ "mode": mode, "templates": tmpl })
+    };
+    root.insert("dns_over_https".into(), doh_obj);
+    if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(root)) {
+        let tmp = eb_dir.join("Local State.tmp");
+        if std::fs::write(&tmp, serialized.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &state_path).or_else(|_| {
+                let _ = std::fs::copy(&tmp, &state_path);
+                std::fs::remove_file(&tmp)
+            });
+        }
+    }
+}
+
+fn load_window_icon() -> Option<Icon> {
+    const ICON_RGBA: &[u8] = include_bytes!("../assets/rust-chrome-64.rgba");
+    Icon::from_rgba(ICON_RGBA.to_vec(), 64, 64).ok()
+}
+
+pub fn create_desktop_shortcut_for_exe(exe_path: &Path) -> Result<std::path::PathBuf, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe_path;
+        Err("Desktop shortcuts are only supported on Windows".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let target = exe_path.to_string_lossy().to_string();
+        let work_dir = exe_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let script = concat!(
+            "$d=[Environment]::GetFolderPath('Desktop');",
+            "$lnk=Join-Path $d 'rust-chrome.lnk';",
+            "$ws=New-Object -ComObject WScript.Shell;",
+            "$s=$ws.CreateShortcut($lnk);",
+            "$s.TargetPath=$env:RC_SC_TARGET;",
+            "$s.WorkingDirectory=$env:RC_SC_DIR;",
+            "$s.IconLocation=($env:RC_SC_TARGET + ',0');",
+            "$s.Description='rust-chrome Desktop Browser';",
+            "$s.Save();",
+            "Write-Output $lnk"
+        );
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
+            .env("RC_SC_TARGET", &target)
+            .env("RC_SC_DIR", &work_dir)
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("Failed to invoke PowerShell: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "PowerShell shortcut script failed".into()
+            } else {
+                err
+            });
+        }
+        let lnk = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if lnk.is_empty() {
+            return Err("Desktop shortcut path missing".into());
+        }
+        Ok(std::path::PathBuf::from(lnk))
     }
 }
 

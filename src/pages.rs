@@ -284,11 +284,16 @@ fn render_color_swatches(cur_color: &str, seed_hex: &str) -> String {
 fn swatch_css() -> &'static str {
     r#".swatches { display:flex; flex-wrap:wrap; align-items:center; gap:9px; }
   .swatch {
-    width:28px; height:28px; border-radius:50%; border:2px solid transparent; cursor:pointer;
-    padding:0; box-shadow:inset 0 0 0 1px rgba(128,128,128,.28); transition:transform .12s ease;
+    position:relative; width:28px; height:28px; border-radius:50%; border:2px solid transparent; cursor:pointer;
+    padding:0; box-shadow:inset 0 0 0 1px rgba(128,128,128,.28); transition:transform .12s ease, box-shadow .12s ease;
   }
   .swatch:hover { transform:scale(1.1); }
-  .swatch.on { border-color:var(--fg); box-shadow:0 0 0 2px var(--card), 0 0 0 4px var(--accent); }
+  .swatch.on { border-color:var(--card); box-shadow:0 0 0 2px var(--accent); }
+  .swatch.on::after {
+    content:''; position:absolute; inset:0; margin:auto; width:12px; height:12px;
+    background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 13l4 4L19 7'/%3E%3C/svg%3E") center/contain no-repeat;
+    filter:drop-shadow(0 1px 1px rgba(0,0,0,.45));
+  }
   .swatch-custom {
     display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px;
     border-radius:50%; border:1px solid var(--bord); overflow:hidden; cursor:pointer;
@@ -296,6 +301,34 @@ fn swatch_css() -> &'static str {
   .swatch-custom.on { box-shadow:0 0 0 2px var(--card), 0 0 0 4px var(--accent); }
   .swatch-custom input { width:38px; height:38px; border:0; padding:0; margin:-4px; background:none; cursor:pointer; }"#
 }
+
+fn switch_css() -> &'static str {
+    r#"input[type=checkbox].rc-tog {
+    appearance:none; -webkit-appearance:none; position:relative; flex:0 0 auto;
+    width:36px; height:20px; border-radius:10px; background:var(--bord);
+    margin:0; cursor:pointer; transition:background-color .16s ease;
+  }
+  input[type=checkbox].rc-tog::after {
+    content:''; position:absolute; top:3px; left:3px; width:14px; height:14px; border-radius:50%;
+    background:var(--card); box-shadow:0 1px 3px rgba(0,0,0,.25); transition:transform .16s ease;
+  }
+  input[type=checkbox].rc-tog:checked { background:var(--accent); }
+  input[type=checkbox].rc-tog:checked::after { transform:translateX(16px); background:var(--accent-fg); }"#
+}
+
+const BRAND_LOGO_SVG: &str = include_str!("../assets/rust-chrome.svg");
+const SVG_SYNC: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-15.5-6.36L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 15.5 6.36L21 16"/><path d="M16 16h5v5"/></svg>"#;
+const SVG_WARN: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>"#;
+const SVG_FOLDER: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>"#;
+const SVG_STAR: &str = r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4 6.1 20.5l1.2-6.5-4.8-4.6 6.6-.9z"/></svg>"#;
+const SVG_BOOKMARKS: &str = r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12a1 1 0 0 1 1 1v16l-7-4-7 4V5a1 1 0 0 1 1-1z"/></svg>"#;
+const SVG_EDIT: &str = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>"#;
+const SVG_FILE: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>"#;
+const SVG_GLOBE: &str = r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>"#;
+const SVG_KEY: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="5.5"/><path d="M21 2l-9.6 9.6M15.5 7.5l3 3"/></svg>"#;
+const SVG_SUN: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>"#;
+const SVG_MOON: &str = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"/></svg>"#;
+const SVG_SEARCH: &str = r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>"#;
 
 fn not_found_html(msg: &str, pal: &ThemePalette) -> String {
     let vars = pal.css_vars();
@@ -430,6 +463,7 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
         bucket_rows[pos].push_str(&format!(
             "<div class=\"row\" data-idx=\"{idx}\" data-ts=\"{ts}\" data-day=\"{day_esc}\" data-u=\"{url}\" data-q=\"{title} {url}\">\
              <span class=\"tm\" data-ts=\"{ts}\">{time_str}</span>\
+             <span class=\"h-ic\">{SVG_GLOBE}</span>\
              <span class=\"grow\"><div class=\"t\">{title}</div><div class=\"u\">{url}</div></span>\
              <button class=\"btn act-del\" data-hdel=\"{idx}\" title=\"Delete\">Delete</button>\
              </div>",
@@ -454,40 +488,45 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
 <html><head><meta charset="utf-8"><title>History</title><style>
   {vars}
   html,body {{ margin:0; min-height:100%; }}
-  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:20px 28px 14px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
-  h1 {{ margin:0 0 3px; font-size:20px; font-weight:500; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; -webkit-font-smoothing:antialiased; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:16px 28px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
   .sub {{ color:var(--fg2); font-size:12px; }}
   .tools {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
-  .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px; font:13px system-ui,sans-serif; outline:none; }}
-  .search:focus {{ border-color:var(--accent); }}
-  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:6px 13px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .search-box {{ position:relative; display:inline-flex; align-items:center; }}
+  .search-box svg {{ position:absolute; left:12px; color:var(--fg2); pointer-events:none; }}
+  .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px 0 34px; font:13px system-ui,sans-serif; outline:none; }}
+  .search:focus {{ border-color:var(--accent); background:var(--card); }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px; padding:6px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; transition:background-color .12s ease; }}
   .btn:hover:not(:disabled) {{ background:var(--hover); }}
   .btn:disabled {{ opacity:.4; cursor:default; }}
-  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  .btn.danger {{ color:var(--danger); border-color:var(--bord); }}
+  .btn.danger:hover {{ background:var(--danger-soft); border-color:var(--danger); }}
   select.btn {{ background:var(--card); color:var(--fg); }}
-  .wrap {{ max-width:860px; margin:0 auto; padding:18px 24px 40px; display:flex; flex-direction:column; gap:14px; }}
-  .day-grp {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; overflow:hidden; }}
-  .day-head {{ display:flex; align-items:center; justify-content:space-between; padding:12px 18px; border-bottom:1px solid var(--bord); background:var(--omni); }}
+  .wrap {{ max-width:800px; margin:0 auto; padding:20px 24px 48px; display:flex; flex-direction:column; gap:16px; }}
+  .day-grp {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; overflow:hidden; }}
+  .day-head {{ display:flex; align-items:center; justify-content:space-between; padding:12px 18px; border-bottom:1px solid var(--bord); }}
   .day-head h2 {{ margin:0; font-size:14px; font-weight:600; color:var(--fg); }}
-  .row {{ display:flex; gap:12px; align-items:center; padding:10px 18px; cursor:pointer; border-bottom:1px solid var(--bord); }}
+  .row {{ display:flex; gap:12px; align-items:center; padding:10px 18px; cursor:pointer; border-bottom:1px solid var(--bord); transition:background-color .1s ease; }}
   .row:last-child {{ border-bottom:0; }}
   .row:hover {{ background:var(--hover); }}
-  .tm {{ color:var(--fg2); font-size:12px; font-variant-numeric:tabular-nums; width:44px; flex:0 0 auto; }}
+  .tm {{ color:var(--fg2); font-size:12px; font-variant-numeric:tabular-nums; width:42px; flex:0 0 auto; }}
+  .h-ic {{ width:26px; height:26px; border-radius:7px; background:var(--omni); color:var(--fg2); display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; }}
   .grow {{ flex:1 1 auto; overflow:hidden; }}
   .t {{ white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; }}
-  .u {{ color:var(--fg2); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }}
-  .act-del {{ padding:4px 10px; opacity:.85; flex:0 0 auto; }}
-  .act-del:hover {{ border-color:var(--danger); color:var(--danger); }}
+  .u {{ color:var(--fg2); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; margin-top:1px; }}
+  .act-del {{ padding:4px 11px; opacity:.45; flex:0 0 auto; transition:opacity .12s ease, border-color .12s ease; }}
+  .row:hover .act-del {{ opacity:1; }}
+  .act-del:hover {{ border-color:var(--danger); color:var(--danger); background:var(--danger-soft); }}
   .pager {{ display:flex; align-items:center; justify-content:space-between; padding:4px 0; }}
-  .empty {{ padding:42px; color:var(--fg2); text-align:center; }}
+  .empty {{ padding:48px 24px; color:var(--fg2); text-align:center; background:var(--card); border:1px solid var(--bord); border-radius:14px; }}
   .hidden {{ display:none !important; }}
 </style></head>
 <body>
   <header>
     <div><h1>History</h1><div class="sub">{n} entries &middot; Ctrl+H</div></div>
     <div class="tools">
-      <input class="search" id="h-search" placeholder="Search history">
+      <div class="search-box">{SVG_SEARCH}<input class="search" id="h-search" placeholder="Search history"></div>
       <select class="btn" id="h-sort">
         <option value="newest">Newest first</option>
         <option value="oldest">Oldest first</option>
@@ -670,9 +709,9 @@ pub fn downloads_html(entries: &[DownloadEntry], pal: &ThemePalette) -> String {
             DownloadStatus::Failed => ("err", "Failed / Cancelled".to_string()),
         };
         let warn = if d.dangerous {
-            "<span class=\"warn\">&#9888; Executable / potentially dangerous</span>"
+            format!("<span class=\"warn\">{SVG_WARN} Executable / potentially dangerous</span>")
         } else {
-            ""
+            String::new()
         };
         let size_line = if d.total_bytes > 0 {
             let speed = if d.status == DownloadStatus::InProgress && !d.paused && d.speed_bps > 0 {
@@ -738,12 +777,14 @@ pub fn downloads_html(entries: &[DownloadEntry], pal: &ThemePalette) -> String {
                 )
             }
         };
+        let ico = if d.dangerous { SVG_WARN } else { SVG_FILE };
+        let ico_cls = if d.dangerous { "dl-ico warn-ico" } else { "dl-ico" };
         rows.push_str(&format!(
-            "<div class=\"card\" data-name=\"{name}\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge {badge_cls}\">{status_text}</span>{warn}</div>{size_line}{prog_bar}<div class=\"meta\">{url}</div><div class=\"meta\">{path}</div><div class=\"acts\">{actions}</div></div>"
+            "<div class=\"card\" data-name=\"{name}\"><div class=\"dl-main\"><div class=\"{ico_cls}\">{ico}</div><div class=\"dl-body\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge {badge_cls}\">{status_text}</span>{warn}</div>{size_line}{prog_bar}<div class=\"meta\">{url}</div><div class=\"meta\">{path}</div><div class=\"acts\">{actions}</div></div></div></div>"
         ));
     }
     let empty = if entries.is_empty() {
-        "<div class=\"empty\">No downloads yet</div>"
+        "<div class=\"empty\">Files you download appear here</div>"
     } else {
         ""
     };
@@ -759,37 +800,44 @@ pub fn downloads_html(entries: &[DownloadEntry], pal: &ThemePalette) -> String {
 <html><head><meta charset="utf-8"><title>Downloads</title><style>
   {vars}
   html,body {{ margin:0; min-height:100%; }}
-  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; padding:20px 28px 14px; border-bottom:1px solid var(--bord); }}
-  h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; -webkit-font-smoothing:antialiased; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; padding:16px 28px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
   .sub {{ color:var(--fg2); font-size:12px; }}
   .tools {{ display:flex; align-items:center; gap:8px; }}
-  .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px; font:13px system-ui,sans-serif; outline:none; }}
-  .search:focus {{ border-color:var(--accent); }}
-  .wrap {{ padding:16px 28px 40px; display:flex; flex-direction:column; gap:10px; max-width:860px; }}
-  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:6px; }}
+  .search-box {{ position:relative; display:inline-flex; align-items:center; }}
+  .search-box svg {{ position:absolute; left:12px; color:var(--fg2); pointer-events:none; }}
+  .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px 0 34px; font:13px system-ui,sans-serif; outline:none; }}
+  .search:focus {{ border-color:var(--accent); background:var(--card); }}
+  .wrap {{ margin:0 auto; padding:20px 24px 48px; display:flex; flex-direction:column; gap:12px; max-width:740px; }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; padding:14px 16px; transition:border-color .12s ease; }}
+  .card:hover {{ border-color:var(--fg2); }}
+  .dl-main {{ display:flex; align-items:flex-start; gap:14px; }}
+  .dl-ico {{ width:36px; height:36px; border-radius:10px; background:var(--accent-soft); color:var(--accent); display:flex; align-items:center; justify-content:center; flex:0 0 auto; margin-top:2px; }}
+  .dl-ico.warn-ico {{ background:var(--warn-bg); color:var(--warn-fg); }}
+  .dl-body {{ flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:6px; }}
   .top {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
   .name {{ font-weight:600; font-size:14px; word-break:break-all; }}
   .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--omni); color:var(--fg2); }}
-  .badge.prog {{ background:var(--accent-soft); color:var(--accent); }}
-  .badge.ok {{ background:var(--ok-bg); color:var(--ok-fg); }}
-  .badge.err {{ background:var(--danger-soft); color:var(--danger); }}
-  .warn {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--warn-bg); color:var(--warn-fg); font-weight:600; }}
+  .badge.prog {{ background:var(--accent-soft); color:var(--accent); font-weight:500; }}
+  .badge.ok {{ background:var(--ok-bg); color:var(--ok-fg); font-weight:500; }}
+  .badge.err {{ background:var(--danger-soft); color:var(--danger); font-weight:500; }}
+  .warn {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--warn-bg); color:var(--warn-fg); font-weight:600; display:inline-flex; align-items:center; gap:4px; }}
   .meta {{ color:var(--fg2); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
   .prog {{ width:100%; height:6px; background:var(--omni); border-radius:3px; overflow:hidden; }}
   .bar {{ height:100%; background:var(--accent); transition:width .18s linear; }}
   .acts {{ display:flex; gap:8px; margin-top:4px; flex-wrap:wrap; }}
-  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:5px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px; padding:5px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; }}
   .btn:hover {{ background:var(--hover); }}
-  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
   .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
-  .empty {{ padding:40px; color:var(--fg2); text-align:center; background:var(--card); border:1px dashed var(--bord); border-radius:12px; }}
+  .empty {{ padding:48px 24px; color:var(--fg2); text-align:center; background:var(--card); border:1px solid var(--bord); border-radius:14px; }}
 </style></head>
 <body>
   <header>
     <div><h1>Downloads</h1><div class="sub" id="dl-sub">{n} items &middot; Ctrl+J</div></div>
     <div class="tools">
-      <input class="search" id="dl-search" placeholder="Search download history">
+      <div class="search-box">{SVG_SEARCH}<input class="search" id="dl-search" placeholder="Search download history"></div>
       <button class="btn" id="clear">Clear all</button>
     </div>
   </header>
@@ -800,6 +848,8 @@ pub fn downloads_html(entries: &[DownloadEntry], pal: &ThemePalette) -> String {
   const subEl = document.getElementById('dl-sub');
   const searchEl = document.getElementById('dl-search');
   let allItems = {initial_json};
+  const DL_FILE_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>';
+  const DL_WARN_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg>';
   function esc(s) {{ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
   function fmtBytes(n) {{
     if (!n || n <= 0) return '0 B';
@@ -832,7 +882,7 @@ pub fn downloads_html(entries: &[DownloadEntry], pal: &ThemePalette) -> String {
       const pct = d.total_bytes > 0 ? Math.min(100, Math.round(d.bytes_received * 100 / d.total_bytes)) : 0;
       const cls = inProg ? (d.paused ? '' : 'prog') : (d.status === 'completed' ? 'ok' : 'err');
       const txt = inProg ? (d.paused ? 'Paused' : (d.total_bytes > 0 ? ('Downloading ' + pct + '%') : 'Downloading\u2026')) : (d.status === 'completed' ? 'Completed' : 'Failed / Cancelled');
-      const warn = d.dangerous ? '<span class="warn">&#9888; Executable / potentially dangerous</span>' : '';
+      const warn = d.dangerous ? ('<span class="warn">' + DL_WARN_SVG + ' Executable / potentially dangerous</span>') : '';
       const spd = (inProg && !d.paused && d.speed_bps > 0) ? (' &middot; ' + fmtBytes(d.speed_bps) + '/s') : '';
       const sz = d.total_bytes > 0 ? ('<div class="meta">' + fmtBytes(d.bytes_received) + ' / ' + fmtBytes(d.total_bytes) + spd + '</div>') : (d.bytes_received > 0 ? ('<div class="meta">' + fmtBytes(d.bytes_received) + '</div>') : '');
       const prog = inProg ? ('<div class="prog"><div class="bar" style="width:' + (d.total_bytes > 0 ? pct : 35) + '%;' + (d.paused ? 'opacity:.45;' : '') + '"></div></div>') : '';
@@ -850,8 +900,10 @@ pub fn downloads_html(entries: &[DownloadEntry], pal: &ThemePalette) -> String {
       }} else {{
         acts = '<button class="btn pri" data-retry="' + d.id + '">Retry</button><button class="btn" data-rem="' + d.id + '">Remove</button>';
       }}
-      return '<div class="card"><div class="top"><span class="name">' + esc(d.filename || 'download') + '</span><span class="badge ' + cls + '">' + txt + '</span>' + warn + '</div>'
-        + sz + prog + '<div class="meta">' + esc(d.url) + '</div><div class="meta">' + esc(d.path) + '</div><div class="acts">' + acts + '</div></div>';
+      const ico = d.dangerous ? DL_WARN_SVG : DL_FILE_SVG;
+      const icoCls = d.dangerous ? 'dl-ico warn-ico' : 'dl-ico';
+      return '<div class="card"><div class="dl-main"><div class="' + icoCls + '">' + ico + '</div><div class="dl-body"><div class="top"><span class="name">' + esc(d.filename || 'download') + '</span><span class="badge ' + cls + '">' + txt + '</span>' + warn + '</div>'
+        + sz + prog + '<div class="meta">' + esc(d.url) + '</div><div class="meta">' + esc(d.path) + '</div><div class="acts">' + acts + '</div></div></div></div>';
     }}).join('');
     bindActs(listEl);
   }}
@@ -885,8 +937,8 @@ pub fn bookmarks_html(entries: &[Bookmark], saved_folders: &[String], pal: &Them
     }
     let root_count = entries.iter().filter(|b| b.folder.is_empty()).count();
     let mut tree_items = format!(
-        "<button class=\"tree-item on\" data-tfolder=\"__all__\"><span>&#128218; Bookmarks</span><span class=\"cnt\">{}</span></button>\
-         <button class=\"tree-item\" data-tfolder=\"\"><span>&#11088; Bookmarks bar</span><span class=\"cnt\">{root_count}</span></button>",
+        "<button class=\"tree-item on\" data-tfolder=\"__all__\"><span class=\"ti-lbl\">{SVG_BOOKMARKS}<span>Bookmarks</span></span><span class=\"cnt\">{}</span></button>\
+         <button class=\"tree-item\" data-tfolder=\"\"><span class=\"ti-lbl\">{SVG_STAR}<span>Bookmarks bar</span></span><span class=\"cnt\">{root_count}</span></button>",
         entries.len()
     );
     let mut folder_opts = String::from("<option value=\"\">Bookmarks bar</option>");
@@ -896,9 +948,9 @@ pub fn bookmarks_html(entries: &[Bookmark], saved_folders: &[String], pal: &Them
         folder_opts.push_str(&format!("<option value=\"{f_esc}\">{f_esc}</option>"));
         tree_items.push_str(&format!(
             "<div class=\"tree-row\">\
-               <button class=\"tree-item\" data-tfolder=\"{f_esc}\"><span>&#128193; {f_esc}</span><span class=\"cnt\">{count}</span></button>\
+               <button class=\"tree-item\" data-tfolder=\"{f_esc}\"><span class=\"ti-lbl\">{SVG_FOLDER}<span>{f_esc}</span></span><span class=\"cnt\">{count}</span></button>\
                <div class=\"tree-acts\">\
-                 <button class=\"icon-btn\" data-fren=\"{f_esc}\" title=\"Rename\">&#9998;</button>\
+                 <button class=\"icon-btn\" data-fren=\"{f_esc}\" title=\"Rename\">{SVG_EDIT}</button>\
                  <button class=\"icon-btn danger\" data-fdel=\"{f_esc}\" title=\"Delete\">&times;</button>\
                </div>\
              </div>"
@@ -918,7 +970,7 @@ pub fn bookmarks_html(entries: &[Bookmark], saved_folders: &[String], pal: &Them
         let badge = if b.folder.is_empty() {
             String::new()
         } else {
-            format!("<span class=\"fbadge\">&#128193; {f_esc}</span>")
+            format!("<span class=\"fbadge\">{SVG_FOLDER}<span>{f_esc}</span></span>")
         };
         let mut row_opts = format!(
             "<option value=\"\"{}>Bookmarks bar</option>",
@@ -931,7 +983,7 @@ pub fn bookmarks_html(entries: &[Bookmark], saved_folders: &[String], pal: &Them
         }
         rows.push_str(&format!(
             "<div class=\"row\" data-idx=\"{idx}\" data-folder=\"{f_esc}\" data-u=\"{url}\" data-q=\"{title} {url} {f_esc}\">\
-               <span class=\"dot\">&#9733;</span>\
+               <span class=\"dot\">{SVG_STAR}</span>\
                <span class=\"grow\"><div class=\"t\">{title}{badge}</div><div class=\"u\">{url}</div>\
                  <div class=\"edit-box hidden\" data-edit-box=\"{idx}\">\
                    <input class=\"inp\" data-edit-title=\"{idx}\" value=\"{title}\" placeholder=\"Title\">\
@@ -955,57 +1007,64 @@ pub fn bookmarks_html(entries: &[Bookmark], saved_folders: &[String], pal: &Them
 <html><head><meta charset="utf-8"><title>Bookmark manager</title><style>
   {vars}
   html,body {{ margin:0; min-height:100%; }}
-  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:18px 24px 14px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; -webkit-font-smoothing:antialiased; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:16px 24px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
   h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
   .sub {{ color:var(--fg2); font-size:12px; }}
   .tools {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
-  .search {{ height:34px; width:210px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px; font:13px system-ui,sans-serif; outline:none; }}
-  .search:focus {{ border-color:var(--accent); }}
+  .search-box {{ position:relative; display:inline-flex; align-items:center; }}
+  .search-box svg {{ position:absolute; left:12px; color:var(--fg2); pointer-events:none; }}
+  .search {{ height:34px; width:210px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px 0 34px; font:13px system-ui,sans-serif; outline:none; }}
+  .search:focus {{ border-color:var(--accent); background:var(--card); }}
   .inp {{ height:32px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:12.5px system-ui,sans-serif; outline:none; }}
   .inp:focus {{ border-color:var(--accent); }}
-  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:5px 12px; font:12px system-ui,sans-serif; cursor:pointer; }}
-  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
-  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px; padding:5px 13px; font:500 12px system-ui,sans-serif; cursor:pointer; display:inline-flex; align-items:center; gap:6px; }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
+  .btn.danger {{ color:var(--danger); border-color:var(--bord); }}
+  .btn.danger:hover {{ background:var(--danger-soft); border-color:var(--danger); }}
   .btn:hover {{ background:var(--hover); }}
   .layout {{ display:flex; align-items:flex-start; min-height:calc(100vh - 76px); }}
-  .tree {{ width:248px; flex:0 0 auto; padding:14px 10px; border-right:1px solid var(--bord); display:flex; flex-direction:column; gap:4px; }}
+  .tree {{ width:248px; flex:0 0 auto; padding:14px 10px; border-right:1px solid var(--bord); display:flex; flex-direction:column; gap:3px; }}
   .tree-row {{ display:flex; align-items:center; gap:2px; }}
-  .tree-item {{ flex:1 1 auto; display:flex; align-items:center; justify-content:space-between; gap:6px; border:0; background:transparent; color:var(--fg); border-radius:16px; padding:8px 12px; font:13px system-ui,sans-serif; cursor:pointer; text-align:left; overflow:hidden; }}
+  .tree-item {{ flex:1 1 auto; display:flex; align-items:center; justify-content:space-between; gap:8px; border:0; background:transparent; color:var(--fg); border-radius:18px; padding:8px 12px; font:13px system-ui,sans-serif; cursor:pointer; text-align:left; overflow:hidden; }}
   .tree-item:hover {{ background:var(--hover); }}
   .tree-item.on {{ background:var(--accent-soft); color:var(--accent); font-weight:600; }}
+  .ti-lbl {{ display:inline-flex; align-items:center; gap:9px; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .ti-lbl svg {{ flex:0 0 auto; }}
   .cnt {{ font-size:11px; color:var(--fg2); }}
   .tree-acts {{ display:flex; gap:2px; flex:0 0 auto; }}
-  .icon-btn {{ border:0; background:transparent; color:var(--fg2); width:24px; height:24px; border-radius:50%; cursor:pointer; font-size:13px; }}
+  .icon-btn {{ border:0; background:transparent; color:var(--fg2); width:26px; height:26px; border-radius:50%; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }}
   .icon-btn:hover {{ background:var(--hover); color:var(--fg); }}
   .icon-btn.danger:hover {{ color:var(--danger); }}
-  .main {{ flex:1 1 auto; min-width:0; padding:16px 24px 40px; }}
-  .fren-bar {{ display:flex; align-items:center; gap:8px; padding:10px 14px; margin-bottom:12px; background:var(--card); border:1px solid var(--bord); border-radius:10px; }}
-  .list-card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; overflow:hidden; }}
-  .row {{ display:flex; gap:12px; align-items:center; padding:10px 16px; cursor:pointer; border-bottom:1px solid var(--bord); }}
+  .main {{ flex:1 1 auto; min-width:0; padding:18px 24px 40px; max-width:900px; }}
+  .fren-bar {{ display:flex; align-items:center; gap:8px; padding:10px 14px; margin-bottom:12px; background:var(--card); border:1px solid var(--bord); border-radius:12px; }}
+  .list-card {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; overflow:hidden; }}
+  .row {{ display:flex; gap:12px; align-items:center; padding:11px 16px; cursor:pointer; border-bottom:1px solid var(--bord); transition:background-color .1s ease; }}
   .row:last-child {{ border-bottom:0; }}
   .row:hover {{ background:var(--hover); }}
-  .dot {{ color:#f4b400; font-size:16px; flex:0 0 auto; }}
+  .dot {{ width:26px; height:26px; border-radius:7px; background:var(--accent-soft); color:var(--accent); display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; }}
   .grow {{ flex:1 1 auto; overflow:hidden; }}
   .t {{ white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; display:flex; align-items:center; gap:8px; }}
-  .fbadge {{ font-size:11px; padding:1px 7px; border-radius:10px; background:var(--omni); color:var(--fg2); font-weight:400; }}
-  .u {{ color:var(--fg2); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }}
-  .row-acts {{ display:flex; gap:6px; flex:0 0 auto; }}
-  .edit-box {{ display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }}
-  .empty {{ padding:42px; color:var(--fg2); text-align:center; }}
+  .fbadge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--omni); color:var(--fg2); font-weight:400; display:inline-flex; align-items:center; gap:4px; }}
+  .fbadge svg {{ width:12px; height:12px; }}
+  .u {{ color:var(--fg2); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; margin-top:1px; }}
+  .row-acts {{ display:flex; gap:6px; flex:0 0 auto; opacity:.75; transition:opacity .12s ease; }}
+  .row:hover .row-acts {{ opacity:1; }}
+  .edit-box {{ display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; }}
+  .empty {{ padding:48px 24px; color:var(--fg2); text-align:center; background:var(--card); border:1px solid var(--bord); border-radius:14px; }}
   .hidden {{ display:none !important; }}
 </style></head>
 <body>
   <header>
     <div><h1>Bookmark manager</h1><div class="sub">Bookmarks &middot; {n} saved</div></div>
     <div class="tools">
-      <input class="search" id="bm-search" placeholder="Search bookmarks">
+      <div class="search-box">{SVG_SEARCH}<input class="search" id="bm-search" placeholder="Search bookmarks"></div>
       <input class="inp" id="bm-folder-inp" placeholder="Folder name" style="width:140px;">
       <button class="btn" id="bm-add-folder">Add folder</button>
       <button class="btn" id="bm-sort">Sort by name</button>
       <button class="btn" id="bm-import-html">Import bookmarks HTML</button>
       <button class="btn" id="bm-export-html">Export bookmarks</button>
-      <button class="btn pri" id="bm-sync">&#128260; Import from Chrome</button>
+      <button class="btn pri" id="bm-sync">{SVG_SYNC}<span>Import from Chrome</span></button>
     </div>
   </header>
   <div class="layout">
@@ -1257,7 +1316,7 @@ pub fn error_html(url: &str, reason: &str, pal: &ThemePalette) -> String {
   button.pri {{ border:0; background:var(--accent); color:var(--accent-fg); }}
 </style></head>
 <body>
-  <div class="icon">&#9785;</div>
+  <div class="icon"><svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M9.5 13.5h.01M14.5 13.5h.01"/><path d="M9.5 17.5a3.5 3.5 0 0 1 5 0"/></svg></div>
   <h1>{title}</h1>
   <div class="msg">{message}</div>
   <div class="url">{shown_url}</div>
@@ -1310,6 +1369,18 @@ pub fn settings_html(
     } else {
         ""
     };
+    let doh_checked = if s.secure_dns { "checked" } else { "" };
+    let mut doh_opts = String::new();
+    let cur_doh = crate::storage::sanitize_doh_provider(&s.secure_dns_provider);
+    for (id, label) in [
+        ("cloudflare", "Cloudflare (1.1.1.1)"),
+        ("google", "Google (Public DNS)"),
+        ("quad9", "Quad9 (9.9.9.9)"),
+        ("automatic", "Automatic (OS + DoH fallback)"),
+    ] {
+        let sel = if cur_doh == id { " selected" } else { "" };
+        doh_opts.push_str(&format!("<option value=\"{id}\"{sel}>{label}</option>"));
+    }
     let custom_filter_domains: usize = s.filter_lists.iter().map(|f| f.domains).sum();
     let total_filter_rules = crate::adblock::BLOCKED.len() + custom_filter_domains;
     let mut filter_rows = String::new();
@@ -1442,7 +1513,7 @@ pub fn settings_html(
             .map(|p| format!("{} ({})", p.display_name, p.dir_name))
             .unwrap_or_else(|| dir.to_string());
         format!(
-            "<div class=\"linked-box\"><div><b>Linked 1-to-1 with Chrome:</b> {}</div><div style=\"display:flex;gap:6px;flex-wrap:wrap;\"><button class=\"btn pri\" id=\"s-sync-now\">&#128260; Sync Now</button><button class=\"btn\" id=\"s-unlink\">Unlink</button></div></div>",
+            "<div class=\"linked-box\"><div><b>Linked 1-to-1 with Chrome:</b> {}</div><div style=\"display:flex;gap:6px;flex-wrap:wrap;\"><button class=\"btn pri\" id=\"s-sync-now\">{SVG_SYNC}<span>Sync Now</span></button><button class=\"btn\" id=\"s-unlink\">Unlink</button></div></div>",
             html_escape(&label)
         )
     } else {
@@ -1517,60 +1588,81 @@ pub fn settings_html(
     } else {
         ""
     };
+    let switches_css = switch_css();
+    let ico_user = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.6-3.5 4.8-5 8-5s6.4 1.5 8 5"/></svg>"#;
+    let ico_pal = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1.2" fill="currentColor"/><circle cx="14.5" cy="9.5" r="1.2" fill="currentColor"/><circle cx="9.5" cy="14.5" r="1.2" fill="currentColor"/></svg>"#;
+    let ico_bolt = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>"#;
+    let ico_shield = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 5-3.5 8.2-7 9.5C8.5 20.2 5 17 5 12V6l7-3z"/></svg>"#;
+    let ico_gauge = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 14l4-4"/><path d="M4.6 17A9 9 0 1 1 19.4 17"/></svg>"#;
+    let ico_dl = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7.5 11.5L12 16l4.5-4.5"/><path d="M5 19.5h14"/></svg>"#;
     format!(
         r##"<!doctype html>
 <html><head><meta charset="utf-8"><title>Settings</title><style>
   {vars}
-  html,body {{ margin:0; min-height:100%; }}
-  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ background:var(--tb); padding:18px 24px 14px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
-  h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
+  html,body {{ margin:0; min-height:100%; scroll-behavior:smooth; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; -webkit-font-smoothing:antialiased; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; padding:16px 28px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
   .sub {{ color:var(--fg2); font-size:12px; }}
+  .search-box {{ position:relative; display:inline-flex; align-items:center; }}
+  .search-box svg {{ position:absolute; left:13px; color:var(--fg2); pointer-events:none; }}
+  .s-search {{ height:36px; width:min(320px, 72vw); border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:18px; padding:0 14px 0 36px; font:13px system-ui,sans-serif; outline:none; }}
+  .s-search:focus {{ border-color:var(--accent); background:var(--card); }}
   .layout {{ display:flex; align-items:flex-start; max-width:1080px; margin:0 auto; }}
-  .side {{ width:232px; flex:0 0 auto; padding:18px 12px; position:sticky; top:74px; display:flex; flex-direction:column; gap:4px; }}
-  .nav-item {{ display:flex; align-items:center; gap:10px; border:0; background:transparent; color:var(--fg); border-radius:18px; padding:9px 14px; font:13px system-ui,sans-serif; cursor:pointer; text-align:left; text-decoration:none; }}
+  .side {{ width:236px; flex:0 0 auto; padding:18px 12px; position:sticky; top:76px; display:flex; flex-direction:column; gap:3px; }}
+  .nav-item {{ display:flex; align-items:center; gap:11px; border:0; background:transparent; color:var(--fg); border-radius:20px; padding:9px 14px; font:500 13px system-ui,sans-serif; cursor:pointer; text-align:left; text-decoration:none; transition:background-color .12s ease; }}
+  .nav-item svg {{ color:var(--fg2); flex:0 0 auto; }}
   .nav-item:hover {{ background:var(--hover); }}
   .nav-item.on {{ background:var(--accent-soft); color:var(--accent); font-weight:600; }}
-  .wrap {{ flex:1 1 auto; min-width:0; max-width:780px; padding:18px 24px 48px; display:flex; flex-direction:column; gap:14px; }}
-  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:16px 18px; display:flex; flex-direction:column; gap:14px; scroll-margin-top:88px; }}
-  .card h2 {{ margin:0; font-size:14px; color:var(--accent); }}
-  .row {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
-  .radio-row {{ display:flex; align-items:center; gap:9px; padding:4px 0; cursor:pointer; }}
-  .radio-row input {{ accent-color:var(--accent); cursor:pointer; }}
+  .nav-item.on svg {{ color:var(--accent); }}
+  .wrap {{ flex:1 1 auto; min-width:0; max-width:780px; padding:20px 24px 56px; display:flex; flex-direction:column; gap:16px; }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; padding:18px 20px; display:flex; flex-direction:column; gap:12px; scroll-margin-top:90px; }}
+  .card.hidden {{ display:none; }}
+  .card h2 {{ margin:0 0 2px; font-size:14.5px; font-weight:600; color:var(--accent); }}
+  .row {{ display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--bord); }}
+  .card h2 + .row {{ padding-top:4px; border-top:0; }}
+  .row > span:first-child {{ flex:1 1 260px; line-height:1.4; }}
+  .radio-row {{ display:flex; align-items:center; gap:10px; padding:5px 0; cursor:pointer; }}
+  .radio-row input {{ accent-color:var(--accent); cursor:pointer; width:16px; height:16px; }}
   .path-box {{ font-family:ui-monospace,Consolas,monospace; font-size:12px; padding:6px 10px; background:var(--omni); border:1px solid var(--bord); border-radius:8px; color:var(--fg); word-break:break-all; }}
-  .ex-row {{ display:flex; align-items:center; justify-content:space-between; padding:6px 0; border-top:1px solid var(--bord); }}
-  .perm-card {{ padding:10px 12px; border:1px solid var(--bord); border-radius:10px; background:var(--omni); display:flex; flex-direction:column; gap:8px; }}
+  .ex-row {{ display:flex; align-items:center; justify-content:space-between; padding:7px 0; border-top:1px solid var(--bord); }}
+  .perm-card {{ padding:12px 14px; border:1px solid var(--bord); border-radius:12px; background:var(--omni); display:flex; flex-direction:column; gap:8px; }}
+  .perm-card .row {{ border-top:0; padding-top:0; }}
   .perm-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:8px; }}
   .perm-chip {{ display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12.5px; color:var(--fg2); }}
   .perm-sel {{ width:122px; height:28px; font-size:12px; padding:0 6px; }}
   .inp {{ width:320px; height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:13px system-ui,sans-serif; outline:none; }}
-  .inp:focus {{ border-color:var(--accent); }}
-  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:6px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .inp:focus {{ border-color:var(--accent); background:var(--card); }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px; padding:6px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; display:inline-flex; align-items:center; gap:6px; }}
   .btn:hover {{ background:var(--hover); }}
-  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
   .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
-  .seg {{ display:inline-flex; gap:4px; padding:3px; background:var(--omni); border:1px solid var(--bord); border-radius:18px; }}
-  .seg-btn {{ border:0; background:transparent; color:var(--fg2); border-radius:15px; padding:5px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn.danger:hover {{ background:var(--danger-soft); }}
+  .seg {{ display:inline-flex; gap:3px; padding:3px; background:var(--omni); border:1px solid var(--bord); border-radius:20px; }}
+  .seg-btn {{ border:0; background:transparent; color:var(--fg2); border-radius:16px; padding:5px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; display:inline-flex; align-items:center; gap:6px; }}
   .seg-btn.on {{ background:var(--accent); color:var(--accent-fg); font-weight:600; }}
-  input[type=checkbox] {{ accent-color:var(--accent); transform:scale(1.15); cursor:pointer; }}
-  .muted {{ color:var(--fg2); font-size:12px; }}
-  .linked-box {{ display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:10px; font-size:12.5px; }}
-  .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:8px; font-size:12px; }}
-  .note {{ background:var(--warn-bg); color:var(--warn-fg); padding:10px 14px; border-radius:8px; font-size:12px; }}
+  {switches_css}
+  .muted {{ color:var(--fg2); font-size:12px; line-height:1.45; }}
+  .linked-box {{ display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; background:var(--accent-soft); color:var(--accent); padding:11px 14px; border-radius:12px; font-size:12.5px; }}
+  .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:10px; font-size:12px; }}
+  .note {{ background:var(--warn-bg); color:var(--warn-fg); padding:10px 14px; border-radius:10px; font-size:12px; }}
   {swatches_style}
 </style></head>
 <body>
-  <header><h1>Settings</h1><div class="sub">rustchrome://settings &middot; Chrome Profile Mirror, Appearance, Startup &amp; Privacy</div></header>
+  <header>
+    <div><h1>Settings</h1><div class="sub">rustchrome://settings &middot; Chrome Profile Mirror, Appearance, Startup &amp; Privacy</div></div>
+    <div class="search-box">{SVG_SEARCH}<input class="s-search" id="s-filter" placeholder="Search settings"></div>
+  </header>
   <div class="layout">
     <nav class="side" id="s-nav">
-      <a class="nav-item on" href="#sec-account" data-sec="sec-account">&#128100; You &amp; Chrome</a>
-      <a class="nav-item" href="#sec-appearance" data-sec="sec-appearance">&#127912; Appearance</a>
-      <a class="nav-item" href="#sec-search" data-sec="sec-search">&#128269; Search engine</a>
-      <a class="nav-item" href="#sec-startup" data-sec="sec-startup">&#9889; On startup</a>
-      <a class="nav-item" href="#permissions" data-sec="permissions">&#128737; Privacy and security</a>
-      <a class="nav-item" href="#sec-performance" data-sec="sec-performance">&#9201; Performance</a>
-      <a class="nav-item" href="#sec-downloads" data-sec="sec-downloads">&#8681; Downloads</a>
-      <a class="nav-item" href="#sec-languages" data-sec="sec-languages">&#127760; Languages</a>
+      <a class="nav-item on" href="#sec-account" data-sec="sec-account">{ico_user}<span>You &amp; Chrome</span></a>
+      <a class="nav-item" href="#sec-appearance" data-sec="sec-appearance">{ico_pal}<span>Appearance</span></a>
+      <a class="nav-item" href="#sec-search" data-sec="sec-search">{SVG_SEARCH}<span>Search engine</span></a>
+      <a class="nav-item" href="#sec-startup" data-sec="sec-startup">{ico_bolt}<span>On startup</span></a>
+      <a class="nav-item" href="#permissions" data-sec="permissions">{ico_shield}<span>Privacy and security</span></a>
+      <a class="nav-item" href="#sec-performance" data-sec="sec-performance">{ico_gauge}<span>Performance</span></a>
+      <a class="nav-item" href="#sec-downloads" data-sec="sec-downloads">{ico_dl}<span>Downloads</span></a>
+      <a class="nav-item" href="#sec-languages" data-sec="sec-languages">{SVG_GLOBE}<span>Languages</span></a>
     </nav>
     <div class="wrap">
       {inco_note}
@@ -1579,11 +1671,15 @@ pub fn settings_html(
         <h2>Account, Sign-In &amp; Chrome Profile Mirror (1-to-1)</h2>
         <div class="row">
           <span>Sign in with your Google Account (stays signed in across Google Search, YouTube, Gmail &amp; OAuth sites in this profile)</span>
-          <button class="btn pri" id="s-google-login">&#128273; Sign in to Google</button>
+          <button class="btn pri" id="s-google-login">{SVG_KEY}<span>Sign in to Google</span></button>
         </div>
-        <div class="row"><span>Save passwords &amp; autofill forms</span><input type="checkbox" id="s-pw" {pw_checked}></div>
+        <div class="row"><span>Save passwords &amp; autofill forms</span><input type="checkbox" class="rc-tog" id="s-pw" {pw_checked}></div>
+        <div class="row">
+          <span>Desktop shortcut (pin rust-chrome icon to Windows Desktop)</span>
+          <button class="btn" id="s-desktop-shortcut">Create Desktop shortcut</button>
+        </div>
         {linked_info}
-        <div class="row"><span>Auto-sync linked Chrome profile on launch (theme, colors, search, bookmarks &amp; extensions)</span><input type="checkbox" id="s-auto-sync" {auto_sync_checked}></div>
+        <div class="row"><span>Auto-sync linked Chrome profile on launch (theme, colors, search, bookmarks &amp; extensions)</span><input type="checkbox" class="rc-tog" id="s-auto-sync" {auto_sync_checked}></div>
         <div class="row">
           <span>Link &amp; mirror a Chrome profile</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -1600,8 +1696,8 @@ pub fn settings_html(
           <span>Theme</span>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <div class="seg">
-              <button class="seg-btn{light_on}" data-mode="light">&#9728; Light</button>
-              <button class="seg-btn{dark_on}" data-mode="dark">&#127769; Dark</button>
+              <button class="seg-btn{light_on}" data-mode="light">{SVG_SUN}<span>Light</span></button>
+              <button class="seg-btn{dark_on}" data-mode="dark">{SVG_MOON}<span>Dark</span></button>
             </div>
             <button class="btn" id="s-theme-reset">Reset to default</button>
           </div>
@@ -1610,24 +1706,24 @@ pub fn settings_html(
           <span>Chrome color theme</span>
           {swatches_html}
         </div>
-        <div class="row"><span>Show home button</span><input type="checkbox" id="s-show-home" {show_home_checked}></div>
-        <div class="row"><span>Show bookmarks bar</span><input type="checkbox" id="s-bmbar" {bmbar_checked}></div>
-        <div class="row"><span>Vertical tabs (left sidebar)</span><input type="checkbox" id="s-vtabs" {vtabs_checked}></div>
+        <div class="row"><span>Show home button</span><input type="checkbox" class="rc-tog" id="s-show-home" {show_home_checked}></div>
+        <div class="row"><span>Show bookmarks bar</span><input type="checkbox" class="rc-tog" id="s-bmbar" {bmbar_checked}></div>
+        <div class="row"><span>Vertical tabs (left sidebar)</span><input type="checkbox" class="rc-tog" id="s-vtabs" {vtabs_checked}></div>
         <div class="row"><span>Home page</span><div style="display:flex;gap:6px;"><input class="inp" id="s-home" value="{home}"><button class="btn pri" id="save-home">Save</button></div></div>
         <div class="row"><span>Page zoom</span><select class="inp" style="width:120px;" id="s-zoom">{zoom_opts}</select></div>
-        <div class="row"><span>Use hardware acceleration when available (requires restart)</span><input type="checkbox" id="s-hw" {hw_checked}></div>
+        <div class="row"><span>Use hardware acceleration when available (requires restart)</span><input type="checkbox" class="rc-tog" id="s-hw" {hw_checked}></div>
       </div>
       <div class="card" id="sec-search">
         <h2>Search engine</h2>
         <div class="row"><span>Search engine used in the address bar</span><select class="inp" id="s-search-preset">{search_opts}</select></div>
-        <div class="row"><span>Search URL template (use &#123;&#125;)</span><div style="display:flex;gap:6px;"><input class="inp" id="s-search" value="{search_val}"><button class="btn pri" id="save-search">Save</button></div></div>
+        <div class="row"><span>Search URL template (use &#123;&#125; or %s)</span><div style="display:flex;gap:6px;flex-direction:column;align-items:flex-end;"><div style="display:flex;gap:6px;"><input class="inp" id="s-search" value="{search_val}"><button class="btn pri" id="save-search">Save</button></div><div class="muted" id="s-search-msg" style="min-height:14px;"></div></div></div>
       </div>
       <div class="card" id="sec-startup">
         <h2>On startup</h2>
         <label class="radio-row"><input type="radio" name="startup" value="new_tab" {st_newtab_chk}><span>Open the new tab page</span></label>
         <label class="radio-row"><input type="radio" name="startup" value="continue" {st_cont_chk}><span>Continue where you left off</span></label>
         <label class="radio-row"><input type="radio" name="startup" value="specific" {st_spec_chk}><span>Open a specific page or set of pages</span></label>
-        <div style="padding-left:24px;display:flex;flex-direction:column;gap:8px;">
+        <div style="padding-left:26px;display:flex;flex-direction:column;gap:8px;">
           {startup_rows}
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <input class="inp" id="startup-url-inp" placeholder="https://example.com">
@@ -1638,9 +1734,17 @@ pub fn settings_html(
       <div class="card" id="permissions">
         <h2>Privacy and security</h2>
         <div class="row"><span>Delete browsing data (cookies, cache, history, downloads)</span><button class="btn danger" id="s-clear">Delete browsing data</button></div>
-        <div class="row"><span>Block ads and trackers</span><input type="checkbox" id="s-ad" {ad_checked}></div>
-        <div class="row"><span>Send Global Privacy Control (Sec-GPC: 1)</span><input type="checkbox" id="s-gpc" {gpc_checked}></div>
-        <div class="row"><span>Strict third-party tracker &amp; Privacy Sandbox protection</span><input type="checkbox" id="s-tp" {tp_checked}></div>
+        <div class="row"><span>Block ads and trackers</span><input type="checkbox" class="rc-tog" id="s-ad" {ad_checked}></div>
+        <div class="row"><span>Send Global Privacy Control (Sec-GPC: 1)</span><input type="checkbox" class="rc-tog" id="s-gpc" {gpc_checked}></div>
+        <div class="row"><span>Strict third-party tracker &amp; Privacy Sandbox protection</span><input type="checkbox" class="rc-tog" id="s-tp" {tp_checked}></div>
+        <div class="row">
+          <div>
+            <div>Use secure DNS (DNS-over-HTTPS)</div>
+            <div class="muted">Encrypts DNS lookups (allows privacy search engines like DuckDuckGo even when ISP DNS blocks them; restart to apply)</div>
+          </div>
+          <input type="checkbox" class="rc-tog" id="s-doh" {doh_checked}>
+        </div>
+        <div class="row"><span>Secure DNS provider</span><select class="inp" id="s-doh-provider">{doh_opts}</select></div>
         <div class="row">
           <div>
             <div>Local filter lists (hosts / Adblock domains)</div>
@@ -1687,8 +1791,8 @@ pub fn settings_html(
             <button class="btn" id="s-dl-reset">Reset to default</button>
           </div>
         </div>
-        <div class="row"><span>Ask where to save each file before downloading</span><input type="checkbox" id="s-dl-ask" {ask_dl_checked}></div>
-        <div class="row"><span>Show downloads when they're done</span><input type="checkbox" id="s-dl-done" {show_dl_done_checked}></div>
+        <div class="row"><span>Ask where to save each file before downloading</span><input type="checkbox" class="rc-tog" id="s-dl-ask" {ask_dl_checked}></div>
+        <div class="row"><span>Show downloads when they're done</span><input type="checkbox" class="rc-tog" id="s-dl-done" {show_dl_done_checked}></div>
         <div class="muted">Open certain file types automatically after downloading: executable files remain guarded and require manual reveal in Downloads.</div>
       </div>
       <div class="card" id="sec-languages">
@@ -1703,11 +1807,22 @@ pub fn settings_html(
   </div>
 <script>
   const post = (o) => window.ipc.postMessage(JSON.stringify(o));
-  document.querySelectorAll('#s-nav .nav-item').forEach(a => {{
+  const navLinks = Array.from(document.querySelectorAll('#s-nav .nav-item'));
+  navLinks.forEach(a => {{
     a.onclick = () => {{
-      document.querySelectorAll('#s-nav .nav-item').forEach(x => x.classList.toggle('on', x === a));
+      navLinks.forEach(x => x.classList.toggle('on', x === a));
     }};
   }});
+  const sFilter = document.getElementById('s-filter');
+  if (sFilter) {{
+    sFilter.oninput = () => {{
+      const q = (sFilter.value || '').trim().toLowerCase();
+      document.querySelectorAll('.wrap .card').forEach(card => {{
+        const match = !q || (card.textContent || '').toLowerCase().includes(q);
+        card.classList.toggle('hidden', !match);
+      }});
+    }};
+  }}
   document.querySelectorAll('[data-mode]').forEach(b => {{
     b.onclick = () => post({{ c: 'set_theme', s: b.getAttribute('data-mode') }});
   }});
@@ -1718,6 +1833,8 @@ pub fn settings_html(
   const tcCustom = document.getElementById('tc-custom');
   if (tcCustom) tcCustom.onchange = () => post({{ c: 'set_theme_color', s: tcCustom.value }});
   document.getElementById('s-google-login').onclick = () => post({{ c: 'nav', u: 'https://accounts.google.com' }});
+  const dskBtn = document.getElementById('s-desktop-shortcut');
+  if (dskBtn) dskBtn.onclick = () => post({{ c: 'create_desktop_shortcut' }});
   document.getElementById('s-pw').onchange = () => post({{ c: 'pw_autosave' }});
   document.getElementById('s-auto-sync').onchange = () => post({{ c: 'auto_sync_chrome' }});
   const sNow = document.getElementById('s-sync-now');
@@ -1735,6 +1852,10 @@ pub fn settings_html(
   document.getElementById('s-ad').onchange = () => post({{ c: 'adblock' }});
   document.getElementById('s-gpc').onchange = () => post({{ c: 'toggle_gpc' }});
   document.getElementById('s-tp').onchange = () => post({{ c: 'toggle_tp_block' }});
+  const sDoh = document.getElementById('s-doh');
+  if (sDoh) sDoh.onchange = () => post({{ c: 'toggle_doh' }});
+  const sDohProv = document.getElementById('s-doh-provider');
+  if (sDohProv) sDohProv.onchange = (e) => post({{ c: 'set_doh_provider', s: e.target.value }});
   document.getElementById('s-filter-pick').onclick = () => post({{ c: 'pick_filter_list' }});
   document.querySelectorAll('[data-rm-filter]').forEach(b => {{
     b.onclick = () => post({{ c: 'remove_filter_list', s: b.getAttribute('data-rm-filter') }});
@@ -1753,13 +1874,28 @@ pub fn settings_html(
   document.getElementById('s-open-tasks').onclick = () => post({{ c: 'tasks' }});
   document.getElementById('save-home').onclick = () => post({{ c: 'set_home', u: document.getElementById('s-home').value }});
   const searchInp = document.getElementById('s-search');
+  const searchMsg = document.getElementById('s-search-msg');
+  const submitSearch = (val) => {{
+    const raw = (val || '').trim();
+    if (!raw.includes('{{}}') && !raw.includes('%s')) {{
+      if (searchMsg) searchMsg.textContent = 'Template must include {{}} or %s (example: https://duckduckgo.com/?q={{}})';
+      return;
+    }}
+    if (searchMsg) searchMsg.textContent = 'Search engine saved.';
+    post({{ c: 'set_search', u: raw }});
+  }};
   document.getElementById('s-search-preset').onchange = (e) => {{
     if (e.target.value) {{
       searchInp.value = e.target.value;
-      post({{ c: 'set_search', u: e.target.value }});
+      submitSearch(e.target.value);
+    }} else {{
+      if (searchMsg) searchMsg.textContent = 'Edit URL template below and click Save.';
+      searchInp.focus();
+      searchInp.select();
     }}
   }};
-  document.getElementById('save-search').onclick = () => post({{ c: 'set_search', u: searchInp.value }});
+  document.getElementById('save-search').onclick = () => submitSearch(searchInp.value);
+  searchInp.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') submitSearch(searchInp.value); }});
   document.querySelectorAll('input[name=startup]').forEach(r => {{
     r.onchange = () => post({{ c: 'set_startup_mode', s: r.value }});
   }});
@@ -1855,8 +1991,16 @@ pub fn extensions_html(
             "light" => "<span class=\"badge ram-light\" title=\"Popup/options only — minimal RAM overhead\">Light</span>",
             _ => "<span class=\"badge\" title=\"Background service worker or site-scoped script\">Background</span>",
         };
+        let switches_css = switch_css();
+        let initial_ch: String = ext
+            .name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_else(|| "E".into());
+        let _ = switches_css;
         cards.push_str(&format!(
-            "<div class=\"card\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span>{source_badge}{ram_badge}{mode_badge}<label class=\"tog\"><input type=\"checkbox\" data-toggle=\"{id}\" {checked}> Enabled</label></div><div class=\"desc\">{desc}</div><div class=\"meta\">ID: {id}</div><div class=\"meta\">Path: {path}</div><div class=\"acts\">{popup_btn}{action_btn}{opt_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
+            "<div class=\"card\"><div class=\"ext-top\"><div class=\"ext-badge\">{initial_ch}</div><div class=\"ext-head\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span>{source_badge}{ram_badge}{mode_badge}</div><div class=\"desc\">{desc}</div></div><label class=\"tog\"><input type=\"checkbox\" class=\"rc-tog\" data-toggle=\"{id}\" {checked}></label></div><div class=\"meta\">ID: {id} &middot; {path}</div><div class=\"acts\">{popup_btn}{action_btn}{opt_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
         ));
     }
     let heavy_active = entries
@@ -1908,54 +2052,62 @@ pub fn extensions_html(
         </div>"#
         )
     };
+    let switches_css = switch_css();
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>Extensions</title><style>
   {vars}
   html,body {{ margin:0; min-height:100%; }}
-  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ background:var(--tb); padding:22px 28px 14px; border-bottom:1px solid var(--bord); }}
-  h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; -webkit-font-smoothing:antialiased; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; padding:16px 28px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
   .sub {{ color:var(--fg2); font-size:12px; }}
-  .wrap {{ padding:18px 28px 40px; max-width:880px; display:flex; flex-direction:column; gap:12px; }}
-  .sync-bar {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:14px 16px; }}
+  .wrap {{ margin:0 auto; padding:20px 28px 48px; max-width:980px; display:flex; flex-direction:column; gap:14px; }}
+  .sync-bar {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; background:var(--card); border:1px solid var(--bord); border-radius:14px; padding:14px 18px; }}
   .sync-info {{ flex:1 1 240px; display:flex; flex-direction:column; gap:2px; }}
   .sync-info span {{ color:var(--fg2); font-size:12px; }}
   .sync-bar select {{ height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:12.5px system-ui,sans-serif; }}
-  .loader {{ display:flex; gap:8px; flex-wrap:wrap; background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:12px 16px; }}
+  .loader {{ display:flex; gap:8px; flex-wrap:wrap; background:var(--card); border:1px solid var(--bord); border-radius:14px; padding:12px 18px; }}
   .loader input {{ flex:1 1 240px; height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:13px system-ui,sans-serif; outline:none; }}
-  .loader input:focus {{ border-color:var(--accent); }}
-  .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:8px; font-size:12.5px; }}
+  .loader input:focus {{ border-color:var(--accent); background:var(--card); }}
+  .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:10px; font-size:12.5px; }}
   .status.warn {{ background:var(--warn-bg); color:var(--warn-fg); }}
-  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:14px 18px; display:flex; flex-direction:column; gap:6px; }}
-  .top {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
-  .name {{ font-weight:600; font-size:15px; }}
+  .ext-grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(410px, 1fr)); gap:12px; }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; padding:16px 18px; display:flex; flex-direction:column; gap:10px; }}
+  .ext-top {{ display:flex; align-items:flex-start; gap:12px; }}
+  .ext-badge {{ width:36px; height:36px; border-radius:10px; background:var(--accent-soft); color:var(--accent); font:600 16px system-ui,sans-serif; display:flex; align-items:center; justify-content:center; flex:0 0 auto; }}
+  .ext-head {{ flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:4px; }}
+  .top {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }}
+  .name {{ font-weight:600; font-size:14.5px; }}
   .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--omni); color:var(--fg2); }}
   .badge.src {{ background:var(--accent-soft); color:var(--accent); font-weight:500; }}
   .badge.ram-high {{ background:var(--warn-bg); color:var(--warn-fg); font-weight:500; }}
   .badge.ram-light {{ background:var(--accent-soft); color:var(--accent); font-weight:500; }}
-  .tog {{ margin-left:auto; display:flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; }}
-  .tog input {{ accent-color:var(--accent); }}
-  .desc {{ color:var(--fg2); font-size:13px; }}
-  .meta {{ color:var(--fg2); font-size:12px; font-family:ui-monospace,Consolas,monospace; word-break:break-all; }}
-  .acts {{ display:flex; gap:8px; margin-top:4px; flex-wrap:wrap; }}
-  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:6px 14px; font:12px system-ui,sans-serif; cursor:pointer; white-space:nowrap; }}
+  .tog {{ margin-left:auto; display:flex; align-items:center; gap:6px; cursor:pointer; flex:0 0 auto; }}
+  {switches_css}
+  .desc {{ color:var(--fg2); font-size:12.5px; line-height:1.4; }}
+  .meta {{ color:var(--fg2); font-size:11.5px; font-family:ui-monospace,Consolas,monospace; word-break:break-all; opacity:.85; }}
+  .acts {{ display:flex; gap:8px; margin-top:auto; padding-top:4px; flex-wrap:wrap; }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px; padding:5px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; white-space:nowrap; }}
   .btn:hover {{ background:var(--hover); }}
-  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
-  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
-  .empty {{ padding:36px; text-align:center; color:var(--fg2); background:var(--card); border:1px dashed var(--bord); border-radius:12px; }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
+  .btn.danger {{ color:var(--danger); border-color:var(--bord); }}
+  .btn.danger:hover {{ background:var(--danger-soft); border-color:var(--danger); }}
+  .empty {{ padding:48px 24px; text-align:center; color:var(--fg2); background:var(--card); border:1px solid var(--bord); border-radius:14px; }}
   code {{ background:var(--omni); padding:2px 6px; border-radius:4px; }}
 </style></head>
 <body>
   <header>
-    <h1>Chrome Extensions</h1>
-    <div class="sub">{n} installed &middot; Synced Chrome extensions + unpacked MV2/MV3 via WebView2</div>
+    <div>
+      <h1>Chrome Extensions</h1>
+      <div class="sub">{n} installed &middot; Synced Chrome extensions + unpacked MV2/MV3 via WebView2</div>
+    </div>
   </header>
   <div class="wrap">
     {loader_box}
     {status_banner}
     {empty}
-    {cards}
+    <div class="ext-grid">{cards}</div>
   </div>
 <script>
   const post = (o) => window.ipc.postMessage(JSON.stringify(o));
@@ -2230,18 +2382,23 @@ pub fn help_html(pal: &ThemePalette) -> String {
 <html><head><meta charset="utf-8"><title>Help</title><style>
   {vars}
   html,body{{margin:0;min-height:100%;}}
-  body{{background:var(--bg);color:var(--fg);font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;padding:40px;box-sizing:border-box;}}
-  h1{{font-size:22px;font-weight:500;}}
-  .card{{background:var(--card);border:1px solid var(--bord);border-radius:12px;padding:20px 24px;max-width:640px;margin-bottom:16px;}}
-  .card h2{{margin:0 0 8px;font-size:16px;font-weight:500;color:var(--accent);}}
-  .card p{{color:var(--fg2);line-height:1.5;margin:0;}}
-  code{{background:var(--omni);padding:2px 6px;border-radius:4px;color:var(--fg);}}
+  body{{background:var(--bg);color:var(--fg);font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;-webkit-font-smoothing:antialiased;}}
+  header{{background:var(--tb);padding:16px 28px;border-bottom:1px solid var(--bord);}}
+  h1{{margin:0 0 2px;font-size:20px;font-weight:500;}}
+  .sub{{color:var(--fg2);font-size:12px;}}
+  .wrap{{max-width:740px;margin:0 auto;padding:22px 24px 48px;display:flex;flex-direction:column;gap:14px;}}
+  .card{{background:var(--card);border:1px solid var(--bord);border-radius:14px;padding:18px 22px;}}
+  .card h2{{margin:0 0 8px;font-size:15px;font-weight:600;color:var(--accent);}}
+  .card p{{color:var(--fg2);line-height:1.6;margin:0;}}
+  code{{background:var(--omni);padding:2px 6px;border-radius:5px;color:var(--fg);font:12px ui-monospace,Consolas,monospace;}}
 </style></head>
 <body>
-  <h1>rust-chrome Help</h1>
-  <div class="card"><h2>A lightweight Chromium browser</h2><p>Shell custom Rust + engine WebView2 (Chromium). Fitur: tab, profil terpisah, incognito, sync extension Chrome, kustomisasi warna &amp; dark mode, bookmark, riwayat, ad-block, peringatan keamanan, print, find, mode layar penuh.</p></div>
-  <div class="card"><h2>Shortcut utama</h2><p><code>Ctrl+T</code> tab baru &middot; <code>Ctrl+N</code> window baru &middot; <code>Ctrl+W</code> tutup tab &middot; <code>Ctrl+K</code> command palette &middot; <code>Ctrl+Shift+A</code> cari tab &middot; <code>Ctrl+Shift+B</code> bookmarks bar &middot; <code>Ctrl+D</code> bookmark tab &middot; <code>Ctrl+Shift+D</code> bookmark semua tab &middot; <code>Ctrl+Shift+O</code> bookmark manager &middot; <code>Ctrl+S</code> simpan halaman &middot; <code>Ctrl+L</code> url bar &middot; <code>Ctrl+R</code>/<code>F5</code> reload &middot; <code>Ctrl+Shift+N</code> incognito &middot; <code>Ctrl+J</code> downloads &middot; <code>Ctrl+P</code> print &middot; <code>Ctrl+F</code> cari di halaman &middot; <code>Ctrl+H</code> riwayat &middot; <code>Shift+Esc</code> task manager &middot; <code>F12</code> devtools.</p></div>
-  <div class="card"><h2>Tentang keamanan</h2><p>Indikator aman/tidak-aman mengikuti model Chrome. Situs yang tampak berbahaya (lookalike/imitasi brand, TLD abusif, IP mentah) diblokir dengan interstitial <code>rustchrome://warning</code> yang terisolasi origin-nya.</p></div>
+  <header><h1>rust-chrome Help</h1><div class="sub">rustchrome://help &middot; Overview, shortcuts, and security architecture</div></header>
+  <div class="wrap">
+    <div class="card"><h2>Lightweight Chromium Browser</h2><p>Built on a compact Rust desktop shell paired with the Chromium-based WebView2 engine. Includes multi-window tabs, vertical sidebar, tab groups &amp; sleeping tabs, isolated profiles, Incognito mode, Chrome profile/extension sync, custom Material themes, bookmarks, history, downloads, Privacy Shield adblocking, reader mode, and DevTools.</p></div>
+    <div class="card"><h2>Essential Shortcuts</h2><p><code>Ctrl+T</code> new tab &middot; <code>Ctrl+N</code> new window &middot; <code>Ctrl+W</code> close tab &middot; <code>Ctrl+K</code> command palette &middot; <code>Ctrl+Shift+A</code> tab search &middot; <code>Ctrl+Shift+B</code> bookmarks bar &middot; <code>Ctrl+D</code> bookmark tab &middot; <code>Ctrl+Shift+D</code> bookmark all tabs &middot; <code>Ctrl+Shift+O</code> bookmark manager &middot; <code>Ctrl+S</code> save page &middot; <code>Ctrl+L</code> address bar &middot; <code>Ctrl+R</code>/<code>F5</code> reload &middot; <code>Ctrl+Shift+N</code> incognito &middot; <code>Ctrl+J</code> downloads &middot; <code>Ctrl+P</code> print &middot; <code>Ctrl+F</code> find in page &middot; <code>Ctrl+H</code> history &middot; <code>Shift+Esc</code> task manager &middot; <code>F12</code> DevTools.</p></div>
+    <div class="card"><h2>Security &amp; Origin Isolation</h2><p>All internal pages run on an isolated <code>rustchrome://</code> origin with strict IPC validation so arbitrary websites cannot access browser controls or user data. Phishing lookalikes, abusive TLDs, and suspicious hosts are stopped before navigation with a <code>rustchrome://warning</code> interstitial.</p></div>
+  </div>
 </body></html>"#
     )
 }
@@ -2253,46 +2410,59 @@ pub fn shortcuts_html(pal: &ThemePalette) -> String {
 <html><head><meta charset="utf-8"><title>Keyboard shortcuts</title><style>
   {vars}
   html,body{{margin:0;min-height:100%;}}
-  body{{background:var(--bg);color:var(--fg);font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;padding:40px;box-sizing:border-box;}}
-  h1{{font-size:22px;font-weight:500;}}
-  table{{border-collapse:collapse;min-width:560px;}}
-  td{{padding:9px 16px 9px 0;border-bottom:1px solid var(--bord);}}
-  kbd{{background:var(--omni);color:var(--fg);border:1px solid var(--bord);border-radius:4px;padding:2px 7px;font:12px ui-monospace,Consolas,monospace;}}
+  body{{background:var(--bg);color:var(--fg);font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;-webkit-font-smoothing:antialiased;}}
+  header{{background:var(--tb);padding:16px 28px;border-bottom:1px solid var(--bord);position:sticky;top:0;z-index:4;}}
+  h1{{margin:0 0 2px;font-size:20px;font-weight:500;}}
+  .sub{{color:var(--fg2);font-size:12px;}}
+  .wrap{{max-width:860px;margin:0 auto;padding:22px 24px 48px;display:grid;grid-template-columns:repeat(auto-fill,minmax(370px,1fr));gap:16px;align-items:start;}}
+  .card{{background:var(--card);border:1px solid var(--bord);border-radius:14px;padding:16px 18px;}}
+  .card h2{{margin:0 0 10px;font-size:14px;font-weight:600;color:var(--accent);}}
+  table{{width:100%;border-collapse:collapse;}}
+  td{{padding:8px 0;border-bottom:1px solid var(--bord);font-size:13px;}}
+  tr:last-child td{{border-bottom:0;}}
+  td:first-child{{color:var(--fg2);padding-right:12px;white-space:nowrap;}}
+  kbd{{background:var(--omni);color:var(--fg);border:1px solid var(--bord);border-radius:5px;padding:2px 7px;font:11.5px ui-monospace,Consolas,monospace;box-shadow:inset 0 -1px 0 var(--bord);}}
 </style></head>
 <body>
-  <h1>Keyboard shortcuts</h1>
-  <table>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>T</kbd></td><td>New tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td><td>Close tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></td><td>Reopen closed tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd></td><td>Tab search</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New window</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Command palette</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd></td><td>Show/hide bookmarks bar</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td><td>New Incognito session</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Next / previous tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>&#8211;<kbd>9</kbd></td><td>Switch to tab 1&#8211;8 / last tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td><td>Focus address bar</td></tr>
-  <tr><td><kbd>Alt</kbd>+<kbd>Enter</kbd></td><td>Open address bar URL in new tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>R</kbd> / <kbd>F5</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd></td><td>Reload / Hard reload</td></tr>
-  <tr><td><kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Alt</kbd>+<kbd>Right</kbd></td><td>Back / Forward</td></tr>
-  <tr><td><kbd>Mouse MB4</kbd> / <kbd>Mouse MB5</kbd></td><td>Back / Forward</td></tr>
-  <tr><td><kbd>Middle-click (MB3)</kbd></td><td>Close tab / Open bookmark or Home in new tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd></td><td>Zoom in / out / reset</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>H</kbd></td><td>History</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>J</kbd></td><td>Downloads</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save page as&#8230;</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Bookmark this tab</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></td><td>Bookmark all tabs&#8230;</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td><td>Open bookmark manager</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>P</kbd></td><td>Print</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find in page</td></tr>
-  <tr><td><kbd>F11</kbd></td><td>Full screen</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Del</kbd></td><td>Delete browsing data</td></tr>
-  <tr><td><kbd>F12</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></td><td>Developer tools</td></tr>
-  <tr><td><kbd>Shift</kbd>+<kbd>Esc</kbd></td><td>Task manager</td></tr>
-  <tr><td><kbd>Esc</kbd></td><td>Close open popup or find bar</td></tr>
-  </table>
+  <header><h1>Keyboard &amp; Mouse Shortcuts</h1><div class="sub">rustchrome://shortcuts &middot; Quick navigation and power controls</div></header>
+  <div class="wrap">
+    <div class="card"><h2>Tabs &amp; Windows</h2><table>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>T</kbd></td><td>New tab</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td><td>Close tab</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></td><td>Reopen closed tab</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd></td><td>Tab search</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New window</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td><td>New Incognito session</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Next / previous tab</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>&#8211;<kbd>9</kbd></td><td>Switch to tab 1&#8211;8 / last tab</td></tr>
+    </table></div>
+    <div class="card"><h2>Navigation &amp; Mouse</h2><table>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td><td>Focus address bar</td></tr>
+      <tr><td><kbd>Alt</kbd>+<kbd>Enter</kbd></td><td>Open address bar URL in new tab</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>R</kbd> / <kbd>F5</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd></td><td>Reload / Hard reload</td></tr>
+      <tr><td><kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Alt</kbd>+<kbd>Right</kbd></td><td>Back / Forward</td></tr>
+      <tr><td><kbd>Mouse MB4</kbd> / <kbd>Mouse MB5</kbd></td><td>Back / Forward</td></tr>
+      <tr><td><kbd>Middle-click (MB3)</kbd></td><td>Close tab / Open bookmark or Home in new tab</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd></td><td>Zoom in / out / reset</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Close open popup or find bar</td></tr>
+    </table></div>
+    <div class="card"><h2>Pages, Bookmarks &amp; Tools</h2><table>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Command palette</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd></td><td>Show/hide bookmarks bar</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Bookmark this tab</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></td><td>Bookmark all tabs&#8230;</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td><td>Open bookmark manager</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>H</kbd></td><td>History</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>J</kbd></td><td>Downloads</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save page as&#8230;</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>P</kbd></td><td>Print</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find in page</td></tr>
+      <tr><td><kbd>F11</kbd></td><td>Full screen</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Del</kbd></td><td>Delete browsing data</td></tr>
+      <tr><td><kbd>F12</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></td><td>Developer tools</td></tr>
+      <tr><td><kbd>Shift</kbd>+<kbd>Esc</kbd></td><td>Task manager</td></tr>
+    </table></div>
+  </div>
 </body></html>"#
     )
 }
@@ -2377,6 +2547,7 @@ fn ntp_tiles_html(settings: &Settings, sites: &[TopSite], incognito: bool) -> St
             .collect()
     };
     let mut h = String::from("<div class=\"tiles\">");
+    let more_svg = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="6" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="18" r="1.7"/></svg>"#;
     for (label, url) in &items {
         let l = html_escape(label);
         let u = html_escape(url);
@@ -2385,13 +2556,26 @@ fn ntp_tiles_html(settings: &Settings, sites: &[TopSite], incognito: bool) -> St
             .next()
             .map(|c| c.to_uppercase().collect())
             .unwrap_or_default();
+        let letter_esc = html_escape(&letter);
+        let host = host_of(url);
+        let fav_html = if !host.is_empty() {
+            let fav_url = format!(
+                "https://www.google.com/s2/favicons?domain={}&sz=64",
+                html_escape(&host)
+            );
+            format!(
+                "<img class=\"tile-fav\" src=\"{fav_url}\" alt=\"\" referrerpolicy=\"no-referrer\" onerror=\"this.style.display='none';this.nextElementSibling.style.display='inline';\"><span class=\"tile-ch\" style=\"display:none;\">{letter_esc}</span>"
+            )
+        } else {
+            format!("<span class=\"tile-ch\">{letter_esc}</span>")
+        };
         h.push_str(&format!(
-            "<div class=\"tile\" data-tile=\"{u}\"><button class=\"tile-more\" type=\"button\" data-tile-menu=\"{u}\" data-tile-title=\"{l}\" title=\"More actions\">&#8942;</button><span class=\"tile-ic\">{}</span><span class=\"tile-l\">{l}</span></div>",
-            html_escape(&letter)
+            "<div class=\"tile\" data-tile=\"{u}\"><button class=\"tile-more\" type=\"button\" data-tile-menu=\"{u}\" data-tile-title=\"{l}\" title=\"More actions\">{more_svg}</button><span class=\"tile-ic\">{fav_html}</span><span class=\"tile-l\">{l}</span></div>"
         ));
     }
     if items.len() < 10 {
-        h.push_str("<div class=\"tile tile-add\" id=\"ntp-add-tile\" title=\"Add shortcut\"><span class=\"tile-ic\">+</span><span class=\"tile-l\">Add shortcut</span></div>");
+        let plus_svg = r#"<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"#;
+        h.push_str(&format!("<div class=\"tile tile-add\" id=\"ntp-add-tile\" title=\"Add shortcut\"><span class=\"tile-ic\">{plus_svg}</span><span class=\"tile-l\">Add shortcut</span></div>"));
     }
     h.push_str("</div>");
     h
@@ -2405,8 +2589,13 @@ pub fn start_html(
     pal: &ThemePalette,
 ) -> String {
     let vars = pal.css_vars();
+    let search_ph = html_escape(&format!(
+        "Search {} or type a URL",
+        crate::security::search_engine_name(&settings.search_url)
+    ));
     let tiles_html = ntp_tiles_html(settings, sites, incognito);
     let swatches_style = swatch_css();
+    let switches_css = switch_css();
     let swatches_html = render_color_swatches(&settings.theme_color, &pal.seed_hex);
     let light_on = if !pal.dark { " on" } else { "" };
     let dark_on = if pal.dark { " on" } else { "" };
@@ -2414,7 +2603,7 @@ pub fn start_html(
     let home_on = if settings.show_home_button { " checked" } else { "" };
     let vtabs_on = if settings.vertical_tabs { " checked" } else { "" };
     let hint = if incognito {
-        "You\u{2019}ve gone Incognito &mdash; history and cookies are not saved".to_string()
+        "History, cookies, site data, and form entries are cleared when all Incognito windows close.".to_string()
     } else if let Some(dir) = settings.linked_chrome_profile.as_deref() {
         let label = chrome_profiles
             .iter()
@@ -2422,16 +2611,30 @@ pub fn start_html(
             .map(|p| format!("{} ({})", p.display_name, p.dir_name))
             .unwrap_or_else(|| dir.to_string());
         format!(
-            "Mirrored 1-to-1 with Chrome: <b>{}</b> &middot; ads blocked",
+            "Mirrored 1-to-1 with Chrome profile <b>{}</b>",
             html_escape(&label)
         )
     } else {
-        "Chromium engine via WebView2 &middot; Rust shell &middot; Privacy Shield on".to_string()
+        String::new()
+    };
+    let inco_cards = if incognito {
+        r#"<div class="inco-grid">
+    <div class="inco-card">
+      <h3>What stays private</h3>
+      <ul><li>Your browsing history on this device</li><li>Cookies and site data after closing tabs</li><li>Information entered in forms</li></ul>
+    </div>
+    <div class="inco-card">
+      <h3>Still visible to external parties</h3>
+      <ul><li>Websites you visit and accounts you sign into</li><li>Your employer, school, or network administrator</li><li>Your internet service provider</li></ul>
+    </div>
+  </div>"#
+    } else {
+        ""
     };
     let logo_html = if incognito {
-        "<span style=\"display:inline-flex;align-items:center;gap:12px;\"><svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"><path d=\"M3 11h18M7 11l1.5-5h7L17 11\"/><circle cx=\"8\" cy=\"16.5\" r=\"2.5\"/><circle cx=\"16\" cy=\"16.5\" r=\"2.5\"/><path d=\"M10.5 16.5h3\"/></svg><span>Incognito</span></span>".to_string()
+        "<div class=\"inco-hero\"><div class=\"inco-ring\"><svg width=\"36\" height=\"36\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"><path d=\"M3 11h18M7 11l1.5-5h7L17 11\"/><circle cx=\"8\" cy=\"16.5\" r=\"2.5\"/><circle cx=\"16\" cy=\"16.5\" r=\"2.5\"/><path d=\"M10.5 16.5h3\"/></svg></div><div class=\"wordmark\">You\u{2019}ve gone Incognito</div></div>".to_string()
     } else {
-        "<span style=\"color:#4285F4\">r</span><span style=\"color:#EA4335\">u</span><span style=\"color:#FBBC05\">s</span><span style=\"color:#4285F4\">t</span><span style=\"color:#34A853\">-</span><span style=\"color:#EA4335\">c</span><span style=\"color:#4285F4\">h</span><span style=\"color:#34A853\">r</span><span style=\"color:#FBBC05\">o</span><span style=\"color:#EA4335\">m</span><span style=\"color:#4285F4\">e</span>".to_string()
+        format!("<div class=\"brand-hero\"><span class=\"brand-mark\">{BRAND_LOGO_SVG}</span><span class=\"wordmark\">rust-chrome</span></div>")
     };
     let title = if incognito { "Incognito" } else { "New Tab" };
     let onboarding_card = if !incognito
@@ -2443,7 +2646,7 @@ pub fn start_html(
         for p in chrome_profiles {
             let dir_esc = html_escape(&p.dir_name);
             let name_esc = html_escape(&p.display_name);
-            let tag = if p.is_last_used { " \u{2605} Last used" } else { "" };
+            let tag = if p.is_last_used { " (Last used)" } else { "" };
             let sel = if p.is_last_used { " selected" } else { "" };
             opts.push_str(&format!(
                 "<option value=\"{dir_esc}\"{sel}>{name_esc} ({dir_esc}) &middot; {} ext{tag}</option>",
@@ -2452,7 +2655,10 @@ pub fn start_html(
         }
         format!(
             r#"<div class="onboard" id="onboard">
-    <div class="ob-head"><b>&#128260; Bring your Chrome profile here</b><span>Mirrors theme, colors, search engine, bookmarks &amp; extensions 1-to-1 and keeps them synced.</span></div>
+    <div class="ob-top">
+      <div class="ob-ic">{SVG_SYNC}</div>
+      <div class="ob-head"><b>Bring your Chrome profile here</b><span>Mirrors theme, colors, search engine, bookmarks &amp; extensions 1-to-1 and keeps them synced.</span></div>
+    </div>
     <div class="ob-row">
       <select id="ob-prof">{opts}</select>
       <button class="ob-btn pri" id="ob-link">Link &amp; Mirror</button>
@@ -2467,13 +2673,14 @@ pub fn start_html(
     let customize_btn = if incognito {
         String::new()
     } else {
-        r#"<div class="top-actions">
+        format!(
+            r#"<div class="top-actions">
     <a class="top-link" href="https://mail.google.com">Gmail</a>
     <a class="top-link" href="https://www.google.com/imghp">Images</a>
     <button class="pill-btn" id="ntp-ext">Extensions</button>
     <button class="pill-btn pri" id="ntp-signin">Sign in</button>
   </div>
-  <button class="cust-btn" id="cust-open"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg><span>Customize Chrome</span></button>
+  <button class="cust-btn" id="cust-open">{SVG_EDIT}<span>Customize Chrome</span></button>
   <aside class="drawer" id="drawer">
     <div class="d-head">
       <h3>Customize Chrome</h3>
@@ -2482,8 +2689,8 @@ pub fn start_html(
     <div class="d-sec">
       <div class="d-lbl">Appearance</div>
       <div class="mode-grid">
-        <button class="mode-card{light_on}" data-mode="light">Light</button>
-        <button class="mode-card{dark_on}" data-mode="dark">Dark</button>
+        <button class="mode-card{light_on}" data-mode="light"><div class="mc-prev mc-light"><span></span></div><div class="mc-lbl">{SVG_SUN}<span>Light</span></div></button>
+        <button class="mode-card{dark_on}" data-mode="dark"><div class="mc-prev mc-dark"><span></span></div><div class="mc-lbl">{SVG_MOON}<span>Dark</span></div></button>
       </div>
     </div>
     <div class="d-sec">
@@ -2492,9 +2699,9 @@ pub fn start_html(
     </div>
     <div class="d-sec">
       <div class="d-lbl">Toolbar &amp; Tabs</div>
-      <label class="d-tog"><span>Show bookmarks bar</span><input type="checkbox" id="d-bmbar"{bmbar_on}></label>
-      <label class="d-tog"><span>Show home button</span><input type="checkbox" id="d-home"{home_on}></label>
-      <label class="d-tog"><span>Vertical tabs</span><input type="checkbox" id="d-vtabs"{vtabs_on}></label>
+      <label class="d-tog"><span>Show bookmarks bar</span><input type="checkbox" class="rc-tog" id="d-bmbar"{bmbar_on}></label>
+      <label class="d-tog"><span>Show home button</span><input type="checkbox" class="rc-tog" id="d-home"{home_on}></label>
+      <label class="d-tog"><span>Vertical tabs</span><input type="checkbox" class="rc-tog" id="d-vtabs"{vtabs_on}></label>
     </div>
     <div class="d-sec">
       <div class="d-lbl">Shortcuts</div>
@@ -2517,50 +2724,61 @@ pub fn start_html(
       </div>
     </div>
   </div>"#
-            .replace("{light_on}", light_on)
-            .replace("{dark_on}", dark_on)
-            .replace("{bmbar_on}", bmbar_on)
-            .replace("{home_on}", home_on)
-            .replace("{vtabs_on}", vtabs_on)
-            .replace("{swatches_html}", &swatches_html)
+        )
+    };
+    let hint_html = if hint.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"hint\">{hint}</div>")
     };
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>{title}</title><style>
   {vars}
-  html,body {{ margin:0; height:100%; }}
+  html,body {{ margin:0; min-height:100%; }}
   body {{
     display:flex; flex-direction:column; align-items:center; justify-content:center; gap:24px;
     background:var(--ntp-bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;
+    padding:48px 20px 64px; box-sizing:border-box; -webkit-font-smoothing:antialiased;
   }}
-  .logo {{ font:600 58px system-ui,"Segoe UI",Roboto,Arial,sans-serif; letter-spacing:-2px; user-select:none; }}
+  .brand-hero {{ display:flex; align-items:center; gap:13px; user-select:none; margin-bottom:2px; }}
+  .brand-mark {{ width:42px; height:42px; display:inline-flex; flex:0 0 auto; filter:drop-shadow(0 2px 6px rgba(0,0,0,.14)); }}
+  .brand-mark svg {{ width:100%; height:100%; display:block; }}
+  .wordmark {{ font:500 34px system-ui,"Segoe UI",Roboto,Arial,sans-serif; letter-spacing:-0.8px; color:var(--fg); }}
+  .inco-hero {{ display:flex; flex-direction:column; align-items:center; gap:14px; text-align:center; user-select:none; }}
+  .inco-ring {{ width:72px; height:72px; border-radius:50%; background:var(--card); border:1px solid var(--bord); display:flex; align-items:center; justify-content:center; color:var(--fg); }}
+  .inco-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:14px; width:min(620px,88vw); }}
+  .inco-card {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; padding:14px 18px; }}
+  .inco-card h3 {{ margin:0 0 8px; font-size:13px; font-weight:600; color:var(--fg); }}
+  .inco-card ul {{ margin:0; padding-left:18px; color:var(--fg2); font-size:12.5px; line-height:1.6; }}
   .search-wrap {{
-    position:relative; width:min(580px,78vw); height:46px; border-radius:23px; border:1px solid var(--bord);
+    position:relative; width:min(580px,84vw); height:48px; border-radius:24px; border:1px solid var(--bord);
     background:var(--card); display:flex; align-items:center; padding:0 18px; gap:12px;
-    box-shadow:0 1px 6px rgba(0,0,0,.1); transition:box-shadow .15s ease, border-color .15s ease;
+    box-shadow:0 2px 10px rgba(0,0,0,.07); transition:box-shadow .16s ease, border-color .16s ease;
   }}
-  .search-wrap:focus-within {{ border-color:var(--accent); box-shadow:0 2px 12px rgba(0,0,0,.18); }}
+  .search-wrap:focus-within {{ border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft), 0 4px 16px rgba(0,0,0,.12); }}
   .search-wrap svg {{ color:var(--fg2); flex:0 0 auto; }}
   #q {{
     flex:1 1 auto; height:100%; border:0; background:transparent; color:var(--fg);
     font:15px system-ui,"Segoe UI",Roboto,Arial,sans-serif; outline:none;
   }}
   #q::placeholder {{ color:var(--fg2); }}
-  .hint {{ color:var(--fg2); font-size:12px; }}
-  .tiles {{ display:grid; grid-template-columns:repeat(5,minmax(88px,1fr)); gap:10px; width:min(560px,88vw); margin-top:4px; }}
+  .hint {{ color:var(--fg2); font-size:12px; text-align:center; max-width:560px; }}
+  .tiles {{ display:grid; grid-template-columns:repeat(5,minmax(88px,1fr)); gap:8px; width:min(560px,88vw); margin-top:2px; }}
   @media (max-width:560px) {{ .tiles {{ grid-template-columns:repeat(3,minmax(88px,1fr)); }} }}
-  .tile {{ position:relative; display:flex; flex-direction:column; align-items:center; gap:10px; padding:12px 6px; border-radius:12px; cursor:pointer; text-decoration:none; color:var(--fg); }}
+  .tile {{ position:relative; display:flex; flex-direction:column; align-items:center; gap:9px; padding:12px 6px; border-radius:14px; cursor:pointer; text-decoration:none; color:var(--fg); transition:background-color .12s ease; }}
   .tile:hover {{ background:var(--hover); }}
-  .tile-more {{ position:absolute; top:4px; right:4px; width:24px; height:24px; border:0; border-radius:50%; background:transparent; color:var(--fg2); font-size:15px; line-height:1; cursor:pointer; opacity:0; display:flex; align-items:center; justify-content:center; }}
+  .tile-more {{ position:absolute; top:5px; right:5px; width:24px; height:24px; border:0; border-radius:50%; background:transparent; color:var(--fg2); cursor:pointer; opacity:0; display:flex; align-items:center; justify-content:center; transition:opacity .12s ease, background-color .12s ease; }}
   .tile:hover .tile-more {{ opacity:.85; }}
   .tile-more:hover {{ background:var(--bord); color:var(--fg); opacity:1; }}
-  .tile-ic {{ width:48px; height:48px; border-radius:50%; background:var(--omni); border:1px solid var(--bord); display:flex; align-items:center; justify-content:center; font:600 19px system-ui,sans-serif; color:var(--accent); }}
-  .tile-add .tile-ic {{ font-weight:400; font-size:24px; color:var(--fg); }}
+  .tile-ic {{ width:48px; height:48px; border-radius:50%; background:var(--card); border:1px solid var(--bord); display:flex; align-items:center; justify-content:center; font:600 18px system-ui,sans-serif; color:var(--accent); box-shadow:0 1px 3px rgba(0,0,0,.06); }}
+  .tile-fav {{ width:24px; height:24px; border-radius:4px; object-fit:contain; }}
+  .tile-add .tile-ic {{ color:var(--fg2); background:var(--omni); box-shadow:none; }}
   .tile-l {{ font-size:12px; color:var(--fg); max-width:96px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
   .cust-btn {{
     position:fixed; right:18px; bottom:18px; border:1px solid var(--bord); background:var(--card);
     color:var(--accent); border-radius:20px; padding:8px 16px; font:500 12.5px system-ui,sans-serif;
-    cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,.16); display:inline-flex; align-items:center; gap:7px;
+    cursor:pointer; box-shadow:0 2px 10px rgba(0,0,0,.14); display:inline-flex; align-items:center; gap:7px;
   }}
   .cust-btn:hover {{ background:var(--hover); }}
   .top-actions {{ position:fixed; top:14px; right:18px; display:flex; align-items:center; gap:14px; z-index:10; }}
@@ -2573,24 +2791,31 @@ pub fn start_html(
   .pill-btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
   .pill-btn:hover {{ opacity:.92; }}
   .drawer {{
-    position:fixed; top:12px; right:12px; bottom:12px; width:310px; background:var(--card);
-    border:1px solid var(--bord); border-radius:16px; box-shadow:0 10px 30px rgba(0,0,0,.28);
-    padding:18px; display:none; flex-direction:column; gap:16px; z-index:20; overflow:auto;
+    position:fixed; top:12px; right:12px; bottom:12px; width:320px; background:var(--card);
+    border:1px solid var(--bord); border-radius:16px; box-shadow:0 14px 36px rgba(0,0,0,.26);
+    padding:18px; display:none; flex-direction:column; gap:18px; z-index:20; overflow:auto;
   }}
   .drawer.open {{ display:flex; }}
   .d-head {{ display:flex; align-items:center; justify-content:space-between; }}
   .d-head h3 {{ margin:0; font-size:16px; font-weight:600; }}
-  .d-close {{ border:0; background:transparent; color:var(--fg2); font-size:20px; cursor:pointer; width:30px; height:30px; border-radius:50%; }}
+  .d-close {{ border:0; background:transparent; color:var(--fg2); font-size:20px; cursor:pointer; width:30px; height:30px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; }}
   .d-close:hover {{ background:var(--hover); color:var(--fg); }}
-  .d-lbl {{ font-size:11.5px; font-weight:600; color:var(--fg2); margin-bottom:8px; text-transform:uppercase; letter-spacing:.4px; }}
-  .d-tog {{ display:flex; align-items:center; justify-content:space-between; padding:6px 0; font-size:13px; cursor:pointer; }}
-  .d-tog input {{ accent-color:var(--accent); transform:scale(1.1); cursor:pointer; }}
-  .mode-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }}
+  .d-lbl {{ font-size:11px; font-weight:600; color:var(--fg2); margin-bottom:9px; text-transform:uppercase; letter-spacing:.5px; }}
+  .d-tog {{ display:flex; align-items:center; justify-content:space-between; padding:7px 0; font-size:13px; cursor:pointer; }}
+  {switches_css}
+  .mode-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }}
   .mode-card {{
-    border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:10px;
-    padding:9px; font:500 13px system-ui,sans-serif; cursor:pointer;
+    border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:12px;
+    padding:8px; font:500 12.5px system-ui,sans-serif; cursor:pointer; display:flex; flex-direction:column; gap:7px; align-items:center;
   }}
   .mode-card.on {{ background:var(--accent-soft); border-color:var(--accent); color:var(--accent); font-weight:600; }}
+  .mc-prev {{ width:100%; height:44px; border-radius:8px; border:1px solid var(--bord); position:relative; overflow:hidden; }}
+  .mc-prev span {{ position:absolute; left:8px; right:8px; top:12px; bottom:0; border-radius:5px 5px 0 0; }}
+  .mc-light {{ background:#dee1e6; }}
+  .mc-light span {{ background:#ffffff; border-top:1px solid #dadce0; }}
+  .mc-dark {{ background:#202124; }}
+  .mc-dark span {{ background:#292a2d; border-top:1px solid #3c4043; }}
+  .mc-lbl {{ display:inline-flex; align-items:center; gap:5px; }}
   .reset-btn {{
     margin-top:auto; border:1px solid var(--bord); background:var(--omni); color:var(--fg);
     border-radius:18px; padding:8px 14px; font:12.5px system-ui,sans-serif; cursor:pointer;
@@ -2598,7 +2823,7 @@ pub fn start_html(
   .reset-btn:hover {{ background:var(--hover); }}
   .sc-pop {{
     position:fixed; display:none; min-width:148px; background:var(--card); border:1px solid var(--bord);
-    border-radius:10px; box-shadow:0 6px 20px rgba(0,0,0,.24); padding:5px 0; z-index:25;
+    border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,.22); padding:5px 0; z-index:25;
   }}
   .sc-pop.open {{ display:block; }}
   .sc-mi {{ padding:7px 14px; font-size:12.5px; cursor:pointer; }}
@@ -2609,7 +2834,7 @@ pub fn start_html(
   }}
   .sc-modal.open {{ display:flex; }}
   .sc-card {{
-    width:min(380px,90vw); background:var(--card); border:1px solid var(--bord); border-radius:14px;
+    width:min(380px,90vw); background:var(--card); border:1px solid var(--bord); border-radius:16px;
     padding:18px 20px; box-shadow:0 12px 32px rgba(0,0,0,.32); display:flex; flex-direction:column; gap:12px;
   }}
   .sc-card h3 {{ margin:0; font-size:16px; font-weight:500; }}
@@ -2621,14 +2846,16 @@ pub fn start_html(
   .sc-inp:focus {{ border-color:var(--accent); }}
   .sc-acts {{ display:flex; justify-content:flex-end; gap:8px; margin-top:4px; }}
   .onboard {{
-    width:min(580px,82vw); background:var(--card); border:1px solid var(--bord); border-radius:16px;
-    padding:14px 16px; display:flex; flex-direction:column; gap:10px; box-shadow:0 4px 16px rgba(0,0,0,.14);
+    width:min(580px,84vw); background:var(--card); border:1px solid var(--bord); border-radius:16px;
+    padding:14px 16px; display:flex; flex-direction:column; gap:10px; box-shadow:0 4px 16px rgba(0,0,0,.1);
   }}
-  .ob-head {{ display:flex; flex-direction:column; gap:3px; }}
-  .ob-head span {{ color:var(--fg2); font-size:12px; }}
+  .ob-top {{ display:flex; align-items:flex-start; gap:11px; }}
+  .ob-ic {{ width:32px; height:32px; border-radius:9px; background:var(--accent-soft); color:var(--accent); display:flex; align-items:center; justify-content:center; flex:0 0 auto; }}
+  .ob-head {{ display:flex; flex-direction:column; gap:2px; }}
+  .ob-head span {{ color:var(--fg2); font-size:12px; line-height:1.4; }}
   .ob-row {{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; }}
   .ob-row select {{ flex:1 1 210px; height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:10px; padding:0 10px; font:12.5px system-ui,sans-serif; }}
-  .ob-btn {{ border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:16px; padding:7px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; }}
+  .ob-btn {{ border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:18px; padding:7px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; }}
   .ob-btn:hover {{ background:var(--hover); }}
   .ob-btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
   .ob-btn.ghost {{ border-color:transparent; background:transparent; color:var(--fg2); }}
@@ -2638,10 +2865,11 @@ pub fn start_html(
   <div class="logo">{logo_html}</div>
   <form id="f" class="search-wrap">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-    <input id="q" autofocus spellcheck="false" autocomplete="off" placeholder="Search Google or type a URL">
+    <input id="q" autofocus spellcheck="false" autocomplete="off" placeholder="{search_ph}">
   </form>
   {tiles_html}
-  <div class="hint">{hint}</div>
+  {inco_cards}
+  {hint_html}
   {onboarding_card}
   {customize_btn}
 <script>
@@ -3151,12 +3379,14 @@ mod tests {
             false,
             &Settings {
                 theme_color: "purple".into(),
+                search_url: "https://www.bing.com/search?q={}".into(),
                 ..Settings::default()
             },
             &profs,
             &[],
             &pal,
         );
+        assert!(ntp.contains("Search Bing or type a URL"));
         assert!(ntp.contains("Customize Chrome"));
         assert!(ntp.contains("Bring your Chrome profile here"));
         assert!(ntp.contains("color-scheme:dark"));

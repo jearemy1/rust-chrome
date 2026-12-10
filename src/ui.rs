@@ -45,6 +45,7 @@ pub fn ui_html() -> String {
     background-size:1px 16px; background-position:right center; background-repeat:no-repeat;
     transition:background-color .12s ease, color .12s ease;
   }
+  .tab:has(+ .tab.active), .tab:has(+ .tab:hover), .tab:last-of-type { background-image:none; }
   .tab:hover { background-color:var(--tab-hov); background-image:none; color:var(--fg); border-radius:10px; height:30px; margin-bottom:2px; }
   .tab.active {
     background-color:var(--tb); background-image:none; color:var(--fg); font-weight:500;
@@ -141,7 +142,7 @@ pub fn ui_html() -> String {
   .omni-wrap:hover { background:var(--hover); }
   .omni-wrap:focus-within {
     background:var(--tb); border-color:var(--accent);
-    box-shadow:0 1px 6px rgba(0,0,0,.18);
+    box-shadow:0 0 0 2px var(--accent-soft), 0 2px 8px rgba(0,0,0,.12);
   }
   #lock {
     font-size:11.5px; height:24px; padding:0 7px; border-radius:12px; color:var(--fg);
@@ -170,8 +171,8 @@ pub fn ui_html() -> String {
   #star { width:26px; height:26px; }
   .pop {
     position:absolute; background:var(--tb); border:1px solid var(--bord);
-    border-radius:12px; box-shadow:0 8px 24px rgba(0,0,0,.28); display:none; z-index:10;
-    color:var(--fg);
+    border-radius:14px; box-shadow:0 12px 32px rgba(0,0,0,.22), 0 2px 8px rgba(0,0,0,.10);
+    display:none; z-index:10; color:var(--fg);
   }
   .pop.open { display:block; }
   #menu-panel { top:86px; right:8px; width:280px; max-height:calc(100vh - 96px); overflow:auto; padding:6px 0; z-index:12; }
@@ -241,21 +242,28 @@ pub fn ui_html() -> String {
   .sh-dom:last-child { border-bottom:0; }
   .sh-dom span:last-child { color:var(--fg2); font-variant-numeric:tabular-nums; }
   #omni-drop {
-    position:fixed; top:82px; left:172px; width:480px; max-height:340px; overflow:auto;
-    background:var(--tb); border:1px solid var(--bord); border-radius:12px;
-    box-shadow:0 8px 24px rgba(0,0,0,.28); padding:6px 0; display:none; z-index:11;
+    position:fixed; top:82px; left:172px; width:480px; max-height:360px; overflow:auto;
+    background:var(--tb); border:1px solid var(--bord); border-radius:14px;
+    box-shadow:0 12px 32px rgba(0,0,0,.22), 0 2px 8px rgba(0,0,0,.10); padding:6px 0; display:none; z-index:11;
   }
   #omni-drop.open { display:block; }
-  .sug-item { display:flex; align-items:center; gap:8px; padding:8px 14px; cursor:pointer; color:var(--fg); }
+  .sug-item {
+    display:flex; align-items:center; gap:10px; padding:8px 12px; margin:1px 6px; border-radius:9px;
+    cursor:pointer; color:var(--fg); transition:background-color .1s ease;
+  }
   .sug-item:hover, .sug-item.sel { background:var(--hover); }
-  .sug-kind { font-size:13px; width:22px; flex:0 0 auto; text-align:center; }
+  .sug-kind {
+    width:26px; height:26px; border-radius:50%; background:var(--omni); color:var(--fg2);
+    flex:0 0 auto; display:flex; align-items:center; justify-content:center;
+  }
+  .sug-item.sel .sug-kind, .sug-item:hover .sug-kind { background:var(--accent-soft); color:var(--accent); }
   .sug-title { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
     max-width:240px; }
   .sug-title mark, .sug-url mark { background:transparent; color:var(--accent); font-weight:700; }
   .sug-hint { color:var(--accent); font-size:11px; font-weight:600; flex:0 0 auto; white-space:nowrap; }
-  .sug-url { color:var(--fg2); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; }
-  h4 { margin:8px 14px 6px; color:var(--fg2); font-size:11px; text-transform:uppercase; letter-spacing:.4px; }
-  .row { display:flex; align-items:center; gap:8px; padding:7px 14px; color:var(--fg); cursor:default; }
+  .sug-url { color:var(--fg2); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 1 auto; }
+  h4 { margin:8px 14px 5px; color:var(--fg2); font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; }
+  .row { display:flex; align-items:center; gap:9px; padding:7px 12px; margin:1px 6px; border-radius:8px; color:var(--fg); cursor:default; }
   .row:hover { background:var(--hover); }
   .row .grow { flex:1 1 auto; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
   .row .act {
@@ -263,10 +271,33 @@ pub fn ui_html() -> String {
     border-radius:50%; display:flex; align-items:center; justify-content:center; cursor:pointer;
   }
   .row .act:hover { background:var(--hover); color:var(--fg); }
-  .row.current { font-weight:600; }
+  .row.current { font-weight:600; background:var(--accent-soft); color:var(--accent); }
   .row.inco { color:var(--accent); }
   .switch { margin-left:auto; display:flex; align-items:center; cursor:pointer; }
-  .switch input { accent-color:var(--accent); transform:scale(1.1); cursor:pointer; }
+  .switch input {
+    appearance:none; -webkit-appearance:none; position:relative;
+    width:34px; height:20px; border-radius:10px; background:var(--bord);
+    margin:0; cursor:pointer; flex:0 0 auto; transition:background-color .16s ease;
+  }
+  .switch input::after {
+    content:''; position:absolute; top:3px; left:3px; width:14px; height:14px; border-radius:50%;
+    background:var(--tb); box-shadow:0 1px 2px rgba(0,0,0,.22); transition:transform .16s ease;
+  }
+  .switch input:checked { background:var(--accent); }
+  .switch input:checked::after { transform:translateX(14px); background:var(--accent-fg); }
+  .mi-ic {
+    width:18px; height:18px; display:inline-flex; align-items:center; justify-content:center;
+    color:var(--fg2); flex:0 0 auto;
+  }
+  .ext-ic {
+    width:26px; height:26px; border-radius:8px; background:var(--accent-soft); color:var(--accent);
+    display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+  }
+  .pp-hero {
+    margin:2px 10px 8px; padding:12px; border-radius:12px; background:var(--omni);
+    border:1px solid var(--bord); display:flex; flex-direction:column; gap:10px;
+  }
+  .pp-hero-top { display:flex; align-items:center; gap:10px; min-width:0; }
   .inline-input {
     width:170px; height:28px; border:1px solid var(--bord); border-radius:8px; background:var(--omni);
     color:var(--fg); padding:0 9px; font:12px system-ui,sans-serif; outline:none;
@@ -293,11 +324,12 @@ pub fn ui_html() -> String {
   .zsep { width:1px; height:20px; background:var(--bord); margin:0 4px; }
   .menu-item {
     display:flex; align-items:center; justify-content:space-between; gap:10px;
-    padding:8px 14px; color:var(--fg); cursor:pointer;
+    padding:7px 10px; margin:1px 6px; border-radius:8px; color:var(--fg); cursor:pointer;
+    transition:background-color .1s ease;
   }
   .menu-item:hover { background:var(--hover); }
   .kbd { color:var(--fg2); font-size:11px; font-family:ui-monospace,Consolas,monospace; }
-  .sep { height:1px; background:var(--bord); margin:6px 0; }
+  .sep { height:1px; background:var(--bord); margin:6px 10px; }
   .swatches { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding:6px 14px 8px; }
   .swatch {
     width:22px; height:22px; border-radius:50%; border:2px solid transparent; cursor:pointer;
@@ -313,7 +345,7 @@ pub fn ui_html() -> String {
   .swatch-pick::-webkit-color-swatch-wrapper { padding:0; }
   .swatch-pick::-webkit-color-swatch { border:0; border-radius:50%; }
   #tab-menu { min-width:210px; padding:6px 0; z-index:13; }
-  .mi { padding:8px 14px; color:var(--fg); cursor:default; white-space:nowrap; }
+  .mi { padding:7px 10px; margin:1px 6px; border-radius:8px; color:var(--fg); cursor:default; white-space:nowrap; display:flex; align-items:center; gap:8px; }
   .mi:hover { background:var(--hover); }
   .ext-sub { font-size:11.5px; color:var(--fg2); padding:6px 14px; line-height:1.4; }
   .dl-head { display:flex; align-items:center; justify-content:space-between; padding:6px 14px 8px; border-bottom:1px solid var(--bord); }
@@ -408,9 +440,14 @@ pub fn ui_html() -> String {
     border-radius:16px; padding:0 14px; font:13px system-ui,sans-serif; outline:none;
   }
   #tab-search .ts-input:focus { border-color:var(--accent); }
-  #tab-search .ts-sec { padding:6px 12px 4px; font-size:11px; color:var(--fg2); text-transform:uppercase; letter-spacing:.4px; }
-  #tab-search .ts-item { display:flex; align-items:center; gap:8px; padding:8px 12px; cursor:pointer; }
+  #tab-search .ts-sec { padding:8px 14px 4px; font-size:11px; font-weight:600; color:var(--fg2); text-transform:uppercase; letter-spacing:.5px; }
+  #tab-search .ts-item { display:flex; align-items:center; gap:10px; padding:8px 12px; margin:1px 6px; border-radius:9px; cursor:pointer; }
   #tab-search .ts-item:hover, #tab-search .ts-item.sel { background:var(--hover); }
+  #tab-search .ts-ic {
+    width:26px; height:26px; border-radius:7px; background:var(--omni); color:var(--fg2);
+    display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto;
+  }
+  #tab-search .ts-item.sel .ts-ic, #tab-search .ts-item:hover .ts-ic { background:var(--accent-soft); color:var(--accent); }
   #tab-search .ts-item .ti { font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #tab-search .ts-item .tu { color:var(--fg2); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #tab-search .ts-empty { padding:24px; text-align:center; color:var(--fg2); }
@@ -519,6 +556,32 @@ pub fn ui_html() -> String {
     settings: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 0 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 0 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 0 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9c.2.6.8 1 1.5 1H21a2 2 0 0 1 0 4h-.1c-.7 0-1.3.4-1.5 1z"/></svg>',
     newtab: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>',
     folder: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    sync: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-15.5-6.36L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 15.5 6.36L21 16"/><path d="M16 16h5v5"/></svg>',
+    pinLoc: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-6-5.3-6-10a6 6 0 1 1 12 0c0 4.7-6 10-6 10z"/><circle cx="12" cy="11" r="2.2"/></svg>',
+    cam: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/></svg>',
+    mic: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>',
+    bell: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M10 21h4"/></svg>',
+    clip: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="12" height="16" rx="2"/><path d="M9 4.5h6"/></svg>',
+    sensor: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18h2"/></svg>',
+    cookie: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 9 9 4 4 0 0 1-5-5 4 4 0 0 1-4-4z"/><circle cx="8.5" cy="10.5" r="1"/><circle cx="11" cy="15.5" r="1"/><circle cx="15" cy="13.5" r="1"/></svg>',
+    lock: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
+    ban: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/></svg>',
+    sparkle: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2 5 5 2-5 2-2 5-2-5-5-2 5-2z"/></svg>',
+    plus: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+    win: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>',
+    split: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>',
+    swap: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h12l-3-3M17 17H5l3 3"/></svg>',
+    book: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H12v18H6.5A2.5 2.5 0 0 1 4 18.5z"/><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H12v18h5.5a2.5 2.5 0 0 0 2.5-2.5z"/></svg>',
+    qr: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM18 14h3M14 19v2"/></svg>',
+    moon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"/></svg>',
+    chart: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>',
+    trash: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>',
+    print: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V4h12v5"/><rect x="3" y="9" width="18" height="8" rx="2"/><path d="M6 14h12v6H6z"/></svg>',
+    pin: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5M9 4h6l-1 6 3 3H7l3-3z"/></svg>',
+    edit: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+    reopen: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+    check: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>',
+    full: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
   };
   function fallbackFavSvg(url, incognito) {
     const u = (url || '').toLowerCase();
@@ -953,6 +1016,27 @@ pub fn ui_html() -> String {
     while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
     return (i === 0 ? v : v.toFixed(1)) + ' ' + u[i];
   }
+  function searchEngineName(u) {
+    const raw = String(u || '').toLowerCase();
+    if (!raw) return 'Google';
+    if (raw.includes('bing.com')) return 'Bing';
+    if (raw.includes('duckduckgo.com')) return 'DuckDuckGo';
+    if (raw.includes('yahoo.')) return 'Yahoo';
+    if (raw.includes('brave.com')) return 'Brave';
+    if (raw.includes('ecosia.org')) return 'Ecosia';
+    if (raw.includes('startpage.com')) return 'Startpage';
+    if (raw.includes('kagi.com')) return 'Kagi';
+    if (raw.includes('perplexity.ai')) return 'Perplexity';
+    if (raw.includes('yandex.')) return 'Yandex';
+    if (raw.includes('baidu.com')) return 'Baidu';
+    if (raw.includes('google.')) return 'Google';
+    try {
+      const h = new URL(raw.replace('{}', 'test').replace('%s', 'test')).hostname.replace(/^www\.|^search\./, '');
+      return h || 'Google';
+    } catch (_) {
+      return 'Google';
+    }
+  }
   function applyPalette(st) {
     const pal = st.palette || {};
     const dark = !!pal.dark || (st.settings && st.settings.theme === 'dark');
@@ -1193,7 +1277,7 @@ pub fn ui_html() -> String {
         const sizeTxt = d.total_bytes > 0
           ? fmtBytes(d.bytes_received) + ' / ' + fmtBytes(d.total_bytes)
           : (d.bytes_received > 0 ? fmtBytes(d.bytes_received) : '');
-        const spdTxt = (inProg && !d.paused && d.speed_bps > 0) ? fmtBytes(d.speed_bps) + '/s' : (d.dangerous ? '\u26A0 Executable' : '');
+        const spdTxt = (inProg && !d.paused && d.speed_bps > 0) ? fmtBytes(d.speed_bps) + '/s' : (d.dangerous ? 'Executable' : '');
         h += '<div class="dl-item">'
           + '<div class="dl-top"><span class="dl-name" title="' + esc(d.filename) + '">' + esc(d.filename || 'download') + '</span><span class="dl-st ' + stCls + '">' + stTxt + '</span></div>';
         if (sizeTxt || spdTxt) {
@@ -1242,7 +1326,7 @@ pub fn ui_html() -> String {
     } else {
       activeExts.forEach((ex, idx) => {
         h += '<div class="row">'
-          + '<span>\u{1F9E9}</span><span class="grow" title="' + esc(ex.source || ex.name) + '">' + esc(ex.name) + '</span>'
+          + '<span class="ext-ic">' + SVG.ext + '</span><span class="grow" title="' + esc(ex.source || ex.name) + '">' + esc(ex.name) + '</span>'
           + (ex.popup_path ? '<button class="btn" data-pop-ext="' + idx + '">Popup</button>' : '')
           + (!ex.popup_path && ex.path ? '<button class="btn" data-act-ext="' + idx + '">Action</button>' : '')
           + (ex.options_path ? '<button class="btn" data-opt-ext="' + idx + '">Opts</button>' : '')
@@ -1251,8 +1335,8 @@ pub fn ui_html() -> String {
       });
     }
     h += '<div class="sep"></div>';
-    h += '<div class="menu-item" id="ed-sync"><span>\u{1F504} Sync from Chrome</span></div>';
-    h += '<div class="menu-item" id="ed-manage"><span>Manage extensions</span></div>';
+    h += '<div class="menu-item" id="ed-sync"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="mi-ic">' + SVG.sync + '</span><span>Sync from Chrome</span></span></div>';
+    h += '<div class="menu-item" id="ed-manage"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="mi-ic">' + SVG.settings + '</span><span>Manage extensions</span></span></div>';
     extDrop.innerHTML = h;
     extDrop.querySelectorAll('[data-pop-ext]').forEach(el => {
       el.onclick = () => {
@@ -1276,12 +1360,12 @@ pub fn ui_html() -> String {
     document.getElementById('ed-manage').onclick = () => { closeAllOverlays(); send({ c: 'extensions' }); };
   }
   const PERM_DEFS = [
-    ['location', '\u{1F4CD}', 'Location'],
-    ['camera', '\u{1F4F7}', 'Camera'],
-    ['microphone', '\u{1F3A4}', 'Microphone'],
-    ['notifications', '\u{1F514}', 'Notifications'],
-    ['clipboard', '\u{1F4CB}', 'Clipboard'],
-    ['sensors', '\u{1F4F1}', 'Motion sensors'],
+    ['location', SVG.pinLoc, 'Location'],
+    ['camera', SVG.cam, 'Camera'],
+    ['microphone', SVG.mic, 'Microphone'],
+    ['notifications', SVG.bell, 'Notifications'],
+    ['clipboard', SVG.clip, 'Clipboard'],
+    ['sensors', SVG.sensor, 'Motion sensors'],
   ];
   function renderSiteInfo() {
     const host = state.host || '';
@@ -1290,29 +1374,29 @@ pub fn ui_html() -> String {
     const perms = state.permissions || {};
     const headerTitle = host || (sch === 'rustchrome' ? 'rust-chrome page' : sch === 'file' ? 'Local file' : sch === 'chrome-extension' ? 'Extension page' : 'rust-chrome');
     let h = '<div class="si-head"><span class="si-host" title="' + esc(state.url || host) + '">' + esc(headerTitle) + '</span>'
-      + '<button class="btn" id="si-close" style="padding:1px 7px;" title="Close">&times;</button></div>';
+      + '<button class="btn" id="si-close" style="padding:3px 7px;display:inline-flex;align-items:center;" title="Close">' + SVG.closeX + '</button></div>';
     h += '<div class="si-conn">';
     if (sch === 'rustchrome') {
-      h += '<div class="si-title ok">\u2139 Viewing a secure rust-chrome page</div>'
+      h += '<div class="si-title ok">' + SVG.info + '<span>Viewing a secure rust-chrome page</span></div>'
         + '<div class="si-desc">This built-in internal page runs on an isolated <code>rustchrome://</code> origin without external network trackers or third-party cookies.</div>';
     } else if (sch === 'file') {
-      h += '<div class="si-title">\u{1F4C4} Viewing a local or shared file</div>'
+      h += '<div class="si-title">' + SVG.file + '<span>Viewing a local or shared file</span></div>'
         + '<div class="si-desc">You are viewing a local or shared file stored on your device.</div>';
     } else if (sch === 'chrome-extension') {
-      h += '<div class="si-title ok">\u{1F9E9} Viewing a Chrome extension page</div>'
+      h += '<div class="si-title ok">' + SVG.ext + '<span>Viewing a Chrome extension page</span></div>'
         + '<div class="si-desc">This page belongs to a locally installed WebView2 Chrome extension.</div>';
     } else if (sec === 'secure') {
-      h += '<div class="si-title ok">\u{1F512} Connection is secure</div>'
+      h += '<div class="si-title ok">' + SVG.lock + '<span>Connection is secure</span></div>'
         + '<details class="si-cert"><summary>Certificate is valid</summary>'
         + '<div class="si-desc" style="margin-top:4px;"><b>Certificate information</b><br>'
         + 'Your information (for example, passwords or credit card numbers) is private when it is sent to this site.<br>'
         + 'Issued to: ' + esc(host) + '<br>'
         + 'Protocol: TLS / HTTPS (encrypted transport)</div></details>';
     } else if (sec === 'dangerous') {
-      h += '<div class="si-title bad">\u26D4 Dangerous</div>'
+      h += '<div class="si-title bad">' + SVG.ban + '<span>Dangerous</span></div>'
         + '<div class="si-desc">Dangerous site. Avoid entering passwords or personal details here.</div>';
     } else {
-      h += '<div class="si-title warn">\u26A0 Your connection to this site is not secure</div>'
+      h += '<div class="si-title warn">' + SVG.warn + '<span>Your connection to this site is not secure</span></div>'
         + '<div class="si-desc">You should not enter any sensitive information on this site (for example, passwords or credit cards), because it could be stolen by attackers.</div>';
     }
     h += '</div>';
@@ -1326,7 +1410,7 @@ pub fn ui_html() -> String {
         + '</div>';
       for (const [k, ico, label] of PERM_DEFS) {
         const val = perms[k] || 'ask';
-        h += '<div class="si-perm-row"><span class="si-perm-lbl"><span>' + ico + '</span><span>' + label + '</span></span>'
+        h += '<div class="si-perm-row"><span class="si-perm-lbl"><span class="mi-ic">' + ico + '</span><span>' + label + '</span></span>'
           + '<select class="btn si-sel" data-si-kind="' + k + '">'
           + '<option value="ask"' + (val === 'ask' ? ' selected' : '') + '>Ask (default)</option>'
           + '<option value="allow"' + (val === 'allow' ? ' selected' : '') + '>Allow</option>'
@@ -1334,13 +1418,13 @@ pub fn ui_html() -> String {
           + '</select></div>';
       }
       h += '<div class="sep"></div>'
-        + '<div class="menu-item" id="si-cookies"><span>\u{1F36A} Cookies and site data</span><span class="kbd">' + (isCleared ? 'Cleared' : 'Clear') + '</span></div>';
+        + '<div class="menu-item" id="si-cookies"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="mi-ic">' + SVG.cookie + '</span><span>Cookies and site data</span></span><span class="kbd">' + (isCleared ? 'Cleared' : 'Clear') + '</span></div>';
     } else {
       siteDataClearedHost = '';
       h += '<div class="sep"></div>';
     }
-    h += '<div class="menu-item" id="si-settings"><span>\u2699 Site settings</span><span class="kbd">\u2197</span></div>';
-    h += '<div class="menu-item" id="si-whats-new"><span>\u2728 What\'s new</span><span class="kbd">\u2197</span></div>';
+    h += '<div class="menu-item" id="si-settings"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="mi-ic">' + SVG.settings + '</span><span>Site settings</span></span><span class="kbd">\u2197</span></div>';
+    h += '<div class="menu-item" id="si-whats-new"><span style="display:inline-flex;align-items:center;gap:8px;"><span class="mi-ic">' + SVG.sparkle + '</span><span>What\'s new</span></span><span class="kbd">\u2197</span></div>';
     siteInfo.innerHTML = h;
     document.getElementById('si-close').onclick = () => { siteInfo.classList.remove('open'); syncOverlay(); };
     const rst = document.getElementById('si-reset');
@@ -1518,27 +1602,27 @@ pub fn ui_html() -> String {
   function paletteCommands() {
     const s = state.settings || {};
     return [
-      { id: 'newtab', icon: '+', title: 'New tab', sub: 'Ctrl+T', run: () => send({ c: 'newtab' }) },
-      { id: 'newwin', icon: '\u{1F5D4}', title: 'New window', sub: 'Ctrl+N', run: () => send({ c: 'new_window' }) },
-      { id: 'inco', icon: '\u{1F575}', title: 'New Incognito window', sub: 'Ctrl+Shift+N', run: () => send({ c: 'incognito' }) },
-      { id: 'splitnew', icon: '\u25EB', title: state.splitTabId ? 'Close split view' : 'Split view with new tab', sub: 'Side-by-side panes', run: () => send({ c: state.splitTabId ? 'split_close' : 'split_new_tab' }) },
-      ...(state.splitTabId ? [{ id: 'splitswap', icon: '\u21C4', title: 'Swap split panes', sub: 'Left \u2194 Right', run: () => send({ c: 'split_swap' }) }] : []),
-      { id: 'reader', icon: '\u{1F4D6}', title: 'Open in reading mode', sub: 'Clean article view', run: () => send({ c: 'reading_mode' }) },
-      { id: 'qr', icon: '\u25A3', title: 'Create QR Code for this page', sub: 'Local SVG generator', run: () => send({ c: 'qr_code', u: state.url || '' }) },
-      { id: 'bmbar', icon: '\u2605', title: s.show_bookmarks_bar ? 'Hide bookmarks bar' : 'Show bookmarks bar', sub: 'Ctrl+Shift+B', run: () => send({ c: 'bookmarks_bar' }) },
-      { id: 'vtabs', icon: '\u25EB', title: s.vertical_tabs ? 'Turn off vertical tabs' : 'Turn on vertical tabs', sub: 'Sidebar layout', run: () => send({ c: 'vertical_tabs' }) },
-      { id: 'theme', icon: '\u263E', title: s.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme', sub: 'Appearance', run: () => send({ c: 'theme' }) },
-      { id: 'bm', icon: '\u2605', title: 'Open bookmark manager', sub: 'Ctrl+Shift+O', run: () => send({ c: 'bookmarks' }) },
-      { id: 'hist', icon: '\u{1F557}', title: 'History', sub: 'Ctrl+H', run: () => send({ c: 'history' }) },
-      { id: 'dl', icon: '\u21E9', title: 'Downloads', sub: 'Ctrl+J', run: () => send({ c: 'downloads' }) },
-      { id: 'ext', icon: '\u{1F9E9}', title: 'Extensions', sub: 'Manage Chrome extensions', run: () => send({ c: 'extensions' }) },
-      { id: 'tasks', icon: '\u{1F4CA}', title: 'Task manager', sub: 'Shift+Esc', run: () => send({ c: 'tasks' }) },
-      { id: 'set', icon: '\u2699', title: 'Settings', sub: 'rustchrome://settings', run: () => send({ c: 'settings' }) },
-      { id: 'clear', icon: '\u{1F5D1}', title: 'Delete browsing data\u2026', sub: 'Ctrl+Shift+Del', run: () => send({ c: 'cleardata' }) },
-      { id: 'reload', icon: '\u21BB', title: 'Reload page', sub: 'Ctrl+R', run: () => send({ c: 'reload' }) },
-      { id: 'hard_reload', icon: '\u21BB', title: 'Hard reload (bypass cache)', sub: 'Ctrl+Shift+R', run: () => send({ c: 'reload_mode', i: 1 }) },
-      { id: 'find', icon: '\u{1F50D}', title: 'Find in page', sub: 'Ctrl+F', run: () => send({ c: 'find' }) },
-      { id: 'print', icon: '\u{1F5A8}', title: 'Print\u2026', sub: 'Ctrl+P', run: () => send({ c: 'print' }) },
+      { id: 'newtab', icon: SVG.plus, title: 'New tab', sub: 'Ctrl+T', run: () => send({ c: 'newtab' }) },
+      { id: 'newwin', icon: SVG.win, title: 'New window', sub: 'Ctrl+N', run: () => send({ c: 'new_window' }) },
+      { id: 'inco', icon: SVG.inco, title: 'New Incognito window', sub: 'Ctrl+Shift+N', run: () => send({ c: 'incognito' }) },
+      { id: 'splitnew', icon: SVG.split, title: state.splitTabId ? 'Close split view' : 'Split view with new tab', sub: 'Side-by-side panes', run: () => send({ c: state.splitTabId ? 'split_close' : 'split_new_tab' }) },
+      ...(state.splitTabId ? [{ id: 'splitswap', icon: SVG.swap, title: 'Swap split panes', sub: 'Left \u2194 Right', run: () => send({ c: 'split_swap' }) }] : []),
+      { id: 'reader', icon: SVG.book, title: 'Open in reading mode', sub: 'Clean article view', run: () => send({ c: 'reading_mode' }) },
+      { id: 'qr', icon: SVG.qr, title: 'Create QR Code for this page', sub: 'Local SVG generator', run: () => send({ c: 'qr_code', u: state.url || '' }) },
+      { id: 'bmbar', icon: SVG.starFill, title: s.show_bookmarks_bar ? 'Hide bookmarks bar' : 'Show bookmarks bar', sub: 'Ctrl+Shift+B', run: () => send({ c: 'bookmarks_bar' }) },
+      { id: 'vtabs', icon: SVG.split, title: s.vertical_tabs ? 'Turn off vertical tabs' : 'Turn on vertical tabs', sub: 'Sidebar layout', run: () => send({ c: 'vertical_tabs' }) },
+      { id: 'theme', icon: SVG.moon, title: s.theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme', sub: 'Appearance', run: () => send({ c: 'theme' }) },
+      { id: 'bm', icon: SVG.starOutline, title: 'Open bookmark manager', sub: 'Ctrl+Shift+O', run: () => send({ c: 'bookmarks' }) },
+      { id: 'hist', icon: SVG.hist, title: 'History', sub: 'Ctrl+H', run: () => send({ c: 'history' }) },
+      { id: 'dl', icon: SVG.dl, title: 'Downloads', sub: 'Ctrl+J', run: () => send({ c: 'downloads' }) },
+      { id: 'ext', icon: SVG.ext, title: 'Extensions', sub: 'Manage Chrome extensions', run: () => send({ c: 'extensions' }) },
+      { id: 'tasks', icon: SVG.chart, title: 'Task manager', sub: 'Shift+Esc', run: () => send({ c: 'tasks' }) },
+      { id: 'set', icon: SVG.settings, title: 'Settings', sub: 'rustchrome://settings', run: () => send({ c: 'settings' }) },
+      { id: 'clear', icon: SVG.trash, title: 'Delete browsing data\u2026', sub: 'Ctrl+Shift+Del', run: () => send({ c: 'cleardata' }) },
+      { id: 'reload', icon: SVG.reload, title: 'Reload page', sub: 'Ctrl+R', run: () => send({ c: 'reload' }) },
+      { id: 'hard_reload', icon: SVG.reload, title: 'Hard reload (bypass cache)', sub: 'Ctrl+Shift+R', run: () => send({ c: 'reload_mode', i: 1 }) },
+      { id: 'find', icon: SVG.search, title: 'Find in page', sub: 'Ctrl+F', run: () => send({ c: 'find' }) },
+      { id: 'print', icon: SVG.print, title: 'Print\u2026', sub: 'Ctrl+P', run: () => send({ c: 'print' }) },
     ];
   }
   function openSearchOrPalette(isPalette) {
@@ -1575,13 +1659,13 @@ pub fn ui_html() -> String {
     }
     for (const t of (state.tabs || [])) {
       if (!q || (t.title || '').toLowerCase().includes(q) || (t.url || '').toLowerCase().includes(q)) {
-        out.push({ kind: 'tab', id: t.id, icon: t.pinned ? '\u{1F4CC}' : '\u{1F5C2}', title: t.title || 'New Tab', sub: t.url || '', group: t.group });
+        out.push({ kind: 'tab', id: t.id, icon: t.pinned ? SVG.pin : SVG.tabSwitch, title: t.title || 'New Tab', sub: t.url || '', group: t.group });
       }
     }
     if (wantCmds && q) {
       for (const b of (state.bookmarks || [])) {
         if ((b.title || '').toLowerCase().includes(q) || (b.url || '').toLowerCase().includes(q)) {
-          out.push({ kind: 'bm', icon: '\u2605', title: b.title || b.url, sub: b.url, url: b.url });
+          out.push({ kind: 'bm', icon: SVG.starFill, title: b.title || b.url, sub: b.url, url: b.url });
         }
       }
     }
@@ -1604,7 +1688,7 @@ pub fn ui_html() -> String {
       h += '<div class="ts-empty">' + (paletteMode ? 'No matching commands or tabs' : 'No matching tabs') + '</div>';
     } else {
       h += entries.map((it, i) => '<div class="ts-item' + (i === tsSel ? ' sel' : '') + '" data-pidx="' + i + '">'
-        + '<span>' + it.icon + '</span>'
+        + '<span class="ts-ic">' + it.icon + '</span>'
         + '<span class="grow"><div class="ti">' + esc(it.title) + '</div>'
         + '<div class="tu">' + esc(it.sub) + '</div></span>'
         + (it.group ? '<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:' + (GRP_COLORS[Math.min(it.group.color, 8)] || GRP_COLORS[0]) + ';"></span>' : '')
@@ -1613,7 +1697,7 @@ pub fn ui_html() -> String {
     if (closed.length) {
       h += '<div class="ts-sec">Recently closed</div>';
       h += closed.map(x => '<div class="ts-item" data-creopen="' + x.origIdx + '">'
-        + '<span>\u21BA</span><span class="grow"><div class="ti">' + esc(x.c.title || x.c.url) + '</div>'
+        + '<span class="ts-ic">' + SVG.reopen + '</span><span class="grow"><div class="ti">' + esc(x.c.title || x.c.url) + '</div>'
         + '<div class="tu">' + esc(x.c.url) + '</div></span></div>').join('');
     }
     tabSearchEl.innerHTML = h;
@@ -1702,7 +1786,7 @@ pub fn ui_html() -> String {
     closeAllOverlays();
     dlDangerModal.innerHTML = ''
       + '<div class="dlm-card">'
-      + '  <div class="dlm-title">&#9888; Dangerous file blocked</div>'
+      + '  <div class="dlm-title">' + SVG.warn + '<span>Dangerous file blocked</span></div>'
       + '  <div class="dlm-file">' + esc(dl.filename || 'download') + '</div>'
       + '  <div class="dlm-desc">Executable files or scripts can harm your device. Only keep files from sources you trust.<br><span style="opacity:.8;">' + esc(dl.url || '') + '</span></div>'
       + '  <div class="dlm-acts">'
@@ -2015,29 +2099,27 @@ pub fn ui_html() -> String {
     const linkedDir = s.linked_chrome_profile || '';
     const linkedProf = (state.chromeProfiles || []).find(p => p.dir_name === linkedDir);
     const linkedLabel = linkedProf ? (linkedProf.display_name + ' (' + linkedProf.dir_name + ')') : linkedDir;
-    let h = '<div class="si-head" style="padding:4px 14px 10px;">'
-      + '<div style="display:flex;align-items:center;gap:9px;min-width:0;">'
-      + '<span class="avatar-dot" style="width:30px;height:30px;font-size:13px;flex:0 0 auto;">' + (isInco ? SVG.inco : esc(activeName[0].toUpperCase())) + '</span>'
-      + '<div style="min-width:0;"><div style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(activeName) + '</div>'
-      + '<div style="font-size:11px;color:var(--fg2);">' + (isInco ? 'Private browsing window' : 'rust-chrome profile') + '</div></div></div></div>';
-    if (linkedDir && !isInco) {
-      h += '<div class="ext-sub" style="color:var(--accent);padding-bottom:2px;">Linked 1-to-1: <b>' + esc(linkedLabel) + '</b></div>';
-    }
+    let h = '<div class="pp-hero">'
+      + '<div class="pp-hero-top">'
+      + '<span class="avatar-dot" style="width:36px;height:36px;font-size:15px;flex:0 0 auto;">' + (isInco ? SVG.inco : esc(activeName[0].toUpperCase())) + '</span>'
+      + '<div style="min-width:0;flex:1 1 auto;"><div style="font-weight:600;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(activeName) + '</div>'
+      + '<div style="font-size:11.5px;color:var(--fg2);">' + (isInco ? 'Private browsing window' : (linkedDir ? 'Mirrored: ' + esc(linkedLabel) : 'Local rust-chrome profile')) + '</div></div></div>';
     if (!isInco) {
-      h += '<div class="panel-foot" style="padding:8px 14px 6px;">'
+      h += '<div style="display:flex;gap:6px;">'
         + '<button class="btn pri" id="pp-google" style="flex:1 1 auto;">Sign in to Google</button>'
         + '<button class="btn" id="pp-sync">' + (linkedDir ? 'Sync Now' : 'Link Chrome') + '</button>'
         + '</div>';
     }
-    h += '<div class="sep"></div><h4>Profiles</h4>';
+    h += '</div>';
+    h += '<h4>Profiles</h4>';
     const nonIncoCount = (state.accounts || []).filter(a => !a.incognito).length;
     for (const a of state.accounts) {
       h += '<div class="row' + (a.active ? ' current' : '') + '" data-pp-acct="' + esc(a.name) + '">'
-        + '<span class="avatar-dot" style="width:20px;height:20px;font-size:10.5px;">' + esc((a.name || 'P')[0].toUpperCase()) + '</span>'
+        + '<span class="avatar-dot" style="width:22px;height:22px;font-size:11px;">' + esc((a.name || 'P')[0].toUpperCase()) + '</span>'
         + '<span class="grow acct-lbl">' + esc(a.name) + '</span>'
-        + (a.active ? '<span class="act">&#10003;</span>' : '')
-        + '<button class="acct-act" data-pp-ren="' + esc(a.name) + '" title="Rename profile">\u270F</button>'
-        + (nonIncoCount > 1 ? '<button class="acct-act del" data-pp-del="' + esc(a.name) + '" title="Delete profile">\u{1F5D1}</button>' : '')
+        + (a.active ? '<span class="act" title="Active">' + SVG.check + '</span>' : '')
+        + '<button class="acct-act" data-pp-ren="' + esc(a.name) + '" title="Rename profile">' + SVG.edit + '</button>'
+        + (nonIncoCount > 1 ? '<button class="acct-act del" data-pp-del="' + esc(a.name) + '" title="Delete profile">' + SVG.trash + '</button>' : '')
         + '</div>';
     }
     h += '<div class="panel-foot">'
@@ -2119,7 +2201,7 @@ pub fn ui_html() -> String {
       + '<button class="zval" id="z-val" title="Reset zoom">' + zoomPct + '%</button>'
       + '<button class="zbtn" id="z-in" title="Zoom in">+</button>'
       + '<span class="zsep"></span>'
-      + '<button class="zbtn" id="m-full" title="Full screen (F11)">&#9974;</button>'
+      + '<button class="zbtn" id="m-full" title="Full screen (F11)">' + SVG.full + '</button>'
       + '</div>';
     h += '<div class="menu-item" id="m-print"><span>Print\u2026</span><span class="kbd">Ctrl+P</span></div>';
     h += '<div class="menu-item has-sub" data-sub="findedit"><span>Find and edit</span><span class="menu-sub-arr">&rsaquo;</span></div>';
@@ -2291,7 +2373,7 @@ pub fn ui_html() -> String {
     const q = (omni.value || '').trim();
     omniDrop.innerHTML = sugItems.map((it, idx) =>
       '<div class="sug-item' + (idx === sugIdx ? ' sel' : '') + '" data-sug-idx="' + idx + '">'
-      + '<span class="sug-kind">' + (SUG_ICON[it.kind] || '\u{1F310}') + '</span>'
+      + '<span class="sug-kind">' + (SUG_ICON[it.kind] || SVG.globe) + '</span>'
       + '<span class="sug-title">' + hl(it.title || it.url, q) + '</span>'
       + (it.kind === 'tab'
         ? '<span class="sug-hint">Switch to this tab</span>'
@@ -2394,8 +2476,8 @@ pub fn ui_html() -> String {
     const count = state.adBlocked || 0;
     const doms = Array.isArray(state.blockedDomains) ? state.blockedDomains : [];
     const rules = state.filterCount || 0;
-    let h = '<div class="sh-head"><span class="si-host" title="' + esc(host) + '">\u{1F6E1} Privacy Shield &middot; ' + esc(host) + '</span>'
-      + '<button class="btn" id="sh-close" style="padding:1px 7px;" title="Close">&times;</button></div>';
+    let h = '<div class="sh-head"><span class="si-host" style="display:inline-flex;align-items:center;gap:6px;" title="' + esc(host) + '">' + SVG.shield + '<span>Privacy Shield &middot; ' + esc(host) + '</span></span>'
+      + '<button class="btn" id="sh-close" style="padding:3px 7px;display:inline-flex;align-items:center;" title="Close">' + SVG.closeX + '</button></div>';
     if (state.host) {
       h += '<div class="row" style="padding:8px 0 4px;"><span><b>Shields ' + (siteUp ? 'Up' : 'Down') + '</b> for this site</span>'
         + '<label class="switch"><input type="checkbox" id="sh-site-toggle"' + (siteUp ? ' checked' : '') + '></label></div>';
@@ -2434,6 +2516,8 @@ pub fn ui_html() -> String {
   window.render = (st) => {
     state = st;
     applyPalette(st);
+    const engName = searchEngineName(st.settings && st.settings.search_url);
+    if (omni) omni.placeholder = 'Search ' + engName + ' or type a URL';
     const vtabsOn = !!(st.settings && st.settings.vertical_tabs);
     document.body.classList.toggle('vtabs', vtabsOn);
     const vtabsBtn = document.getElementById('vtabs-btn');
@@ -2698,10 +2782,10 @@ pub fn sidebar_html() -> String {
 <body>
   <div class="vs-shell">
     <div class="vs-head">
-      <button class="vs-btn" id="vs-col" title="Collapse sidebar">&#9703;</button>
+      <button class="vs-btn" id="vs-col" title="Collapse sidebar"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
       <div class="vs-title"><span>Tabs</span><span class="vs-cnt" id="vs-cnt">0</span></div>
-      <button class="vs-btn" id="vs-search" title="Search tabs (Ctrl+Shift+A)">&#128269;</button>
-      <button class="vs-btn" id="vs-horiz" title="Switch to horizontal tabs">&#8644;</button>
+      <button class="vs-btn" id="vs-search" title="Search tabs (Ctrl+Shift+A)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg></button>
+      <button class="vs-btn" id="vs-horiz" title="Switch to horizontal tabs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h12l-3-3M17 17H5l3 3"/></svg></button>
     </div>
     <div id="vs-pins"></div>
     <div id="vstrip"></div>
@@ -2734,11 +2818,21 @@ pub fn sidebar_html() -> String {
     if (i < 0) return { name: k, color: 0 };
     return { name: k.slice(0, i), color: parseInt(k.slice(i + 1), 10) || 0 };
   }
-  function badgeChar(t) {
-    if (t.sleeping) return 'Z';
-    if (t.incognito) return 'I';
-    const ch = (t.title || t.url || 'N').trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '');
-    return (ch[0] || 'N').toUpperCase();
+  const VS_SVG = {
+    globe: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>',
+    inco: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3 11h18M7 11l1.5-5h7L17 11"/><circle cx="8" cy="16.5" r="2.5"/><circle cx="16" cy="16.5" r="2.5"/><path d="M10.5 16.5h3"/></svg>',
+    sleep: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 14.5A8 8 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"/></svg>',
+    volOn: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>',
+    volOff: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>',
+    closeX: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    split: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>',
+    plus: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+  };
+  document.getElementById('vs-new').innerHTML = VS_SVG.plus + '<span class="vs-nlbl">New tab</span>';
+  function fallbackVIcon(t) {
+    if (t.sleeping) return VS_SVG.sleep;
+    if (t.incognito) return VS_SVG.inco;
+    return VS_SVG.globe;
   }
   function fillVIcon(host, t) {
     host.textContent = '';
@@ -2753,12 +2847,12 @@ pub fn sidebar_html() -> String {
       img.className = 'vfav';
       img.alt = '';
       img.referrerPolicy = 'no-referrer';
-      img.onerror = () => { host.textContent = badgeChar(t); };
+      img.onerror = () => { host.innerHTML = fallbackVIcon(t); };
       img.src = t.favicon;
       host.appendChild(img);
       return;
     }
-    host.textContent = badgeChar(t);
+    host.innerHTML = fallbackVIcon(t);
   }
   function applyPalette(st) {
     document.body.dataset.theme = st.theme === 'dark' ? 'dark' : 'light';
@@ -2825,14 +2919,14 @@ pub fn sidebar_html() -> String {
     if (t.audible || t.muted) {
       const aud = document.createElement('span');
       aud.className = 'aud';
-      aud.textContent = t.muted ? '\u{1F507}' : '\u{1F50A}';
+      aud.innerHTML = t.muted ? VS_SVG.volOff : VS_SVG.volOn;
       aud.title = t.muted ? 'Unmute tab' : 'Mute tab';
       aud.onclick = (ev) => { ev.stopPropagation(); send({ c: 'mute', i: t.id }); };
       d.appendChild(aud);
     }
     const x = document.createElement('span');
     x.className = 'x';
-    x.textContent = '\u00d7';
+    x.innerHTML = VS_SVG.closeX;
     x.title = 'Close tab (Ctrl+W)';
     x.onclick = (ev) => { ev.stopPropagation(); send({ c: 'close', i: t.id }); };
     d.appendChild(x);

@@ -378,7 +378,62 @@ pub fn normalize_with(search: &str, input: &str) -> String {
             return format!("https://{s}");
         }
     }
-    search.replacen("{}", &encode_query(s), 1)
+    search_url_with(search, s)
+}
+
+/// Friendly display name for the configured search engine template URL.
+pub fn search_engine_name(search: &str) -> String {
+    let probe = if search.contains("{}") {
+        search.replacen("{}", "test", 1)
+    } else if search.contains("%s") {
+        search.replacen("%s", "test", 1)
+    } else {
+        search.to_string()
+    };
+    let host = host_of(&probe);
+    if host.is_empty() {
+        return "Google".into();
+    }
+    if host == "google.com" || host.ends_with(".google.com") || host.starts_with("google.") || host.contains(".google.") {
+        "Google".into()
+    } else if host == "bing.com" || host.ends_with(".bing.com") {
+        "Bing".into()
+    } else if host == "duckduckgo.com" || host.ends_with(".duckduckgo.com") {
+        "DuckDuckGo".into()
+    } else if host == "yahoo.com" || host.ends_with(".yahoo.com") || host.contains(".yahoo.") {
+        "Yahoo".into()
+    } else if host == "search.brave.com" || host == "brave.com" || host.ends_with(".brave.com") {
+        "Brave".into()
+    } else if host == "ecosia.org" || host.ends_with(".ecosia.org") {
+        "Ecosia".into()
+    } else if host == "startpage.com" || host.ends_with(".startpage.com") {
+        "Startpage".into()
+    } else if host == "kagi.com" || host.ends_with(".kagi.com") {
+        "Kagi".into()
+    } else if host == "perplexity.ai" || host.ends_with(".perplexity.ai") {
+        "Perplexity".into()
+    } else if host == "yandex.com" || host == "yandex.ru" || host.ends_with(".yandex.com") || host.ends_with(".yandex.ru") {
+        "Yandex".into()
+    } else if host == "baidu.com" || host.ends_with(".baidu.com") {
+        "Baidu".into()
+    } else {
+        host.strip_prefix("www.")
+            .or_else(|| host.strip_prefix("search."))
+            .unwrap_or(&host)
+            .to_string()
+    }
+}
+
+/// Build a web search URL using the configured search engine template (`{}` or `%s`).
+pub fn search_url_with(search: &str, query: &str) -> String {
+    let encoded = encode_query(query);
+    if search.contains("{}") {
+        search.replacen("{}", &encoded, 1)
+    } else if search.contains("%s") {
+        search.replacen("%s", &encoded, 1)
+    } else {
+        google_search_url(query)
+    }
 }
 
 pub fn is_nav_url(u: &str) -> bool {
@@ -391,16 +446,22 @@ pub fn is_nav_url(u: &str) -> bool {
 }
 
 pub fn sanitize_search_url(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    if t.is_empty() || t.len() > 256 || !t.contains("{}") {
+    let mut normalized = raw.trim().to_string();
+    if normalized.is_empty() || normalized.len() > 256 {
         return None;
     }
-    let probe = t.replacen("{}", "test", 1);
+    if !normalized.contains("{}") && normalized.contains("%s") {
+        normalized = normalized.replacen("%s", "{}", 1);
+    }
+    if !normalized.contains("{}") {
+        return None;
+    }
+    let probe = normalized.replacen("{}", "test", 1);
     let parsed = Url::parse(&probe).ok()?;
     if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none() {
         return None;
     }
-    Some(t.to_string())
+    Some(normalized)
 }
 
 pub fn sanitize_home_url(search: &str, raw: &str) -> Option<String> {
@@ -613,6 +674,18 @@ mod tests {
     fn settings_urls_reject_unsafe_schemes() {
         assert!(sanitize_search_url("javascript:alert(1)//{}").is_none());
         assert!(sanitize_search_url("https://duckduckgo.com/?q={}").is_some());
+        assert_eq!(
+            sanitize_search_url("https://search.brave.com/search?q=%s").as_deref(),
+            Some("https://search.brave.com/search?q={}")
+        );
+        assert_eq!(search_engine_name("https://www.bing.com/search?q={}"), "Bing");
+        assert_eq!(search_engine_name("https://duckduckgo.com/?q={}"), "DuckDuckGo");
+        assert_eq!(search_engine_name("https://search.yahoo.com/search?p={}"), "Yahoo");
+        assert_eq!(search_engine_name("https://searx.example.org/search?q={}"), "searx.example.org");
+        assert_eq!(
+            search_url_with("https://duckduckgo.com/?q={}", "hello rust"),
+            "https://duckduckgo.com/?q=hello+rust"
+        );
 
         let search = "https://www.google.com/search?q={}";
         assert!(sanitize_home_url(search, "javascript:alert(1)").is_some()); // treated as search query

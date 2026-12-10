@@ -31,6 +31,31 @@ fn default_sleep_timeout() -> u64 {
     900
 }
 
+fn default_doh_provider() -> String {
+    "cloudflare".into()
+}
+
+pub fn sanitize_doh_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "google" => "google".into(),
+        "quad9" => "quad9".into(),
+        "automatic" => "automatic".into(),
+        _ => "cloudflare".into(),
+    }
+}
+
+pub fn doh_mode_and_template(enabled: bool, provider: &str) -> (&'static str, &'static str) {
+    if !enabled {
+        return ("off", "");
+    }
+    match sanitize_doh_provider(provider).as_str() {
+        "google" => ("secure", "https://dns.google/dns-query{?dns}"),
+        "quad9" => ("secure", "https://dns.quad9.net/dns-query"),
+        "automatic" => ("automatic", "https://cloudflare-dns.com/dns-query"),
+        _ => ("secure", "https://cloudflare-dns.com/dns-query"),
+    }
+}
+
 pub fn sanitize_sleep_timeout(secs: u64) -> u64 {
     match secs {
         0 => 0,
@@ -260,6 +285,12 @@ pub struct Settings {
     pub dismissed_top_sites: Vec<String>,
     #[serde(default)]
     pub ntp_shortcuts: Vec<NtpShortcut>,
+    #[serde(default)]
+    pub custom_search_override: bool,
+    #[serde(default = "default_true")]
+    pub secure_dns: bool,
+    #[serde(default = "default_doh_provider")]
+    pub secure_dns_provider: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -317,6 +348,9 @@ impl Default for Settings {
             show_bookmarks_bar: false,
             dismissed_top_sites: Vec::new(),
             ntp_shortcuts: Vec::new(),
+            custom_search_override: false,
+            secure_dns: true,
+            secure_dns_provider: default_doh_provider(),
         }
     }
 }

@@ -133,6 +133,9 @@ pub enum Cmd {
     Extensions,
     Help,
     Shortcuts,
+    CreateDesktopShortcut,
+    ToggleSecureDns,
+    SetSecureDnsProvider(String),
     Exit,
     ReloadTab(u64),
     Duplicate(u64),
@@ -787,6 +790,10 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
         }
         "toggle_gpc" if trusted_internal => Cmd::ToggleGpc,
         "toggle_tp_block" if trusted_internal => Cmd::ToggleThirdPartyBlock,
+        "toggle_doh" if trusted_internal => Cmd::ToggleSecureDns,
+        "set_doh_provider" if trusted_internal => {
+            Cmd::SetSecureDnsProvider(s.chars().take(32).collect())
+        }
         "pick_filter_list" if trusted_internal => Cmd::PickFilterList,
         "remove_filter_list" if trusted_internal => {
             Cmd::RemoveFilterList(s.chars().take(80).collect())
@@ -870,6 +877,7 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
         }
         "clear_site_data" if trusted_internal => Cmd::ClearSiteData(u.chars().take(256).collect()),
         "site_settings" if trusted_internal => Cmd::SiteSettings,
+        "create_desktop_shortcut" if trusted_internal => Cmd::CreateDesktopShortcut,
         "ext_install" if trusted_internal => Cmd::InstallExtension(u.chars().take(1024).collect()),
         "ext_pick" if trusted_internal => Cmd::PickExtensionDir,
         "ext_pick_zip" if trusted_internal => Cmd::PickExtensionZip,
@@ -1189,5 +1197,20 @@ mod tests {
             parse_content_cmd(1, "https://rustchrome.localhost/extensions", r#"{"c":"ext_action","s":"abc"}"#),
             Some(Cmd::RunExtensionAction(ref id)) if id == "abc"
         ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"create_desktop_shortcut"}"#),
+            Some(Cmd::CreateDesktopShortcut)
+        ));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"create_desktop_shortcut"}"#).is_none());
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"toggle_doh"}"#),
+            Some(Cmd::ToggleSecureDns)
+        ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"set_doh_provider","s":"google"}"#),
+            Some(Cmd::SetSecureDnsProvider(ref p)) if p == "google"
+        ));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"toggle_doh"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"set_doh_provider","s":"google"}"#).is_none());
     }
 }
