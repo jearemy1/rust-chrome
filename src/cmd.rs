@@ -241,11 +241,31 @@ pub enum Cmd {
     KeepDangerousDownload(u64),
     DiscardDangerousDownload(u64),
     InstallExtension(String),
+    ExtensionStoreReady {
+        dir: String,
+        store_id: String,
+    },
     PickExtensionDir,
     PickExtensionZip,
     ExtensionPicked(Option<String>),
     ExtensionInstalled(ExtensionRecord),
     ToggleExtension(String, bool),
+    PauseHeavyExtensions,
+    RunExtensionAction(String),
+    ExtBridgeRequest {
+        source_tab_id: u64,
+        ext_id: String,
+        req_id: u64,
+        op: String,
+        args: serde_json::Value,
+    },
+    ExtBridgeReply {
+        target_tab_id: u64,
+        req_id: u64,
+        ok: bool,
+        payload: serde_json::Value,
+    },
+    CloseActionRunner,
     RemoveExtension(String),
     OpenExtensionPage {
         id: String,
@@ -314,6 +334,34 @@ pub fn dispatch_content(proxy: &EventLoopProxy<Cmd>, tab: u64, source_uri: &str,
     if let Some(cmd) = parse_content_cmd(tab, source_uri, body) {
         let _ = proxy.send_event(cmd);
     }
+}
+
+pub fn dispatch_ext_popup(
+    proxy: &EventLoopProxy<Cmd>,
+    win_token: u64,
+    source_uri: &str,
+    body: &str,
+) {
+    if let Some(cmd @ Cmd::ExtBridgeRequest { .. }) = parse_content_cmd(0, source_uri, body) {
+        let _ = proxy.send_event(Cmd::ForWindow(win_token, Box::new(cmd)));
+    }
+}
+
+pub fn trusted_extension_id(uri: &str) -> Option<String> {
+    let parsed = url::Url::parse(uri.trim()).ok()?;
+    if parsed.scheme() != "chrome-extension" {
+        return None;
+    }
+    let host = parsed.host_str()?.trim();
+    if host.is_empty()
+        || host.len() > 64
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
 }
 
 pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
@@ -560,6 +608,7 @@ pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
             path: u.chars().take(512).collect(),
             popup: b,
         },
+        "ext_action" => Cmd::RunExtensionAction(s.chars().take(128).collect()),
         "ext_sync_chrome" => {
             let clean = s.trim();
             Cmd::SyncChromeExtensions((!clean.is_empty()).then(|| clean.chars().take(64).collect()))
@@ -625,18 +674,46 @@ pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
     Some(cmd)
 }
 
-/// Content WebView IPC parser. Privileged commands are accepted ONLY from
+/// Content WebView IPC parser. Privileged browser commands are accepted ONLY from
 /// trusted `rustchrome://` origins (`https://rustchrome.localhost`).
+/// `chrome-extension://` origins may ONLY invoke the extension host bridge (`ext_bridge`).
 pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> {
-    if body.len() > 4096 {
+    let trusted_internal = is_internal_webview_url(source_uri);
+    let trusted_ext = if trusted_internal {
+        None
+    } else {
+        trusted_extension_id(source_uri)
+    };
+    let max_len = if trusted_ext.is_some() { 65_536 } else { 4096 };
+    if body.len() > max_len {
         return None;
     }
-    let trusted_internal = is_internal_webview_url(source_uri);
-    if cfg!(target_os = "windows") && !trusted_internal {
+    if cfg!(target_os = "windows") && !trusted_internal && trusted_ext.is_none() {
         return None;
     }
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let c = v.get("c").and_then(|x| x.as_str()).unwrap_or("");
+    if let Some(ext_id) = trusted_ext {
+        if c != "ext_bridge" {
+            return None;
+        }
+        let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if op.is_empty() || op.len() > 64 {
+            return None;
+        }
+        let req_id = v.get("req_id").and_then(|x| x.as_u64()).unwrap_or(0);
+        let args = v
+            .get("args")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+        return Some(Cmd::ExtBridgeRequest {
+            source_tab_id: tab,
+            ext_id,
+            req_id,
+            op: op.to_string(),
+            args,
+        });
+    }
     let u = v.get("u").and_then(|x| x.as_str()).unwrap_or("");
     let k = v.get("k").and_then(|x| x.as_str()).unwrap_or("");
     let s = v.get("s").and_then(|x| x.as_str()).unwrap_or("");
@@ -799,12 +876,14 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
         "ext_toggle" if trusted_internal => {
             Cmd::ToggleExtension(s.chars().take(128).collect(), b)
         }
+        "ext_pause_heavy" if trusted_internal => Cmd::PauseHeavyExtensions,
         "ext_remove" if trusted_internal => Cmd::RemoveExtension(s.chars().take(128).collect()),
         "ext_open" if trusted_internal => Cmd::OpenExtensionPage {
             id: s.chars().take(128).collect(),
             path: u.chars().take(512).collect(),
             popup: b,
         },
+        "ext_action" if trusted_internal => Cmd::RunExtensionAction(s.chars().take(128).collect()),
         "ext_sync_chrome" if trusted_internal => {
             let clean = s.trim();
             Cmd::SyncChromeExtensions((!clean.is_empty()).then(|| clean.chars().take(64).collect()))
@@ -1099,5 +1178,16 @@ mod tests {
         assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"clear_data_exec","s":"all"}"#).is_none());
         assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"ntp_save_shortcut","name":"X","u":"https://x.test"}"#).is_none());
         assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"ntp_restore_shortcuts"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"ext_bridge","op":"tabs.query","req_id":1}"#).is_none());
+        assert!(parse_content_cmd(1, "chrome-extension://abcdefghijklmnop/popup.html", r#"{"c":"ext_install","u":"C:\\bad"}"#).is_none());
+        assert!(parse_content_cmd(1, "chrome-extension://abcdefghijklmnop/popup.html", r#"{"c":"settings"}"#).is_none());
+        assert!(matches!(
+            parse_content_cmd(0, "chrome-extension://abcdefghijklmnop/popup.html", r#"{"c":"ext_bridge","req_id":7,"op":"tabs.query","args":{"active":true}}"#),
+            Some(Cmd::ExtBridgeRequest { source_tab_id: 0, ref ext_id, req_id: 7, ref op, .. }) if ext_id == "abcdefghijklmnop" && op == "tabs.query"
+        ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/extensions", r#"{"c":"ext_action","s":"abc"}"#),
+            Some(Cmd::RunExtensionAction(ref id)) if id == "abc"
+        ));
     }
 }

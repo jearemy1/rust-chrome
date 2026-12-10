@@ -1845,10 +1845,31 @@ pub fn extensions_html(
         } else {
             ""
         };
+        let action_btn = if ext.enabled && ext.popup_path.is_none() && !ext.path.is_empty() {
+            format!("<button class=\"btn pri\" data-run-action=\"{id}\">Run action</button>")
+        } else {
+            String::new()
+        };
+        let ram_badge = match ext.ram_impact.as_str() {
+            "all_sites" => "<span class=\"badge ram-high\" title=\"Runs content scripts on all websites (higher per-tab RAM)\">High RAM (all sites)</span>",
+            "light" => "<span class=\"badge ram-light\" title=\"Popup/options only — minimal RAM overhead\">Light</span>",
+            _ => "<span class=\"badge\" title=\"Background service worker or site-scoped script\">Background</span>",
+        };
         cards.push_str(&format!(
-            "<div class=\"card\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span>{source_badge}{mode_badge}<label class=\"tog\"><input type=\"checkbox\" data-toggle=\"{id}\" {checked}> Enabled</label></div><div class=\"desc\">{desc}</div><div class=\"meta\">ID: {id}</div><div class=\"meta\">Path: {path}</div><div class=\"acts\">{popup_btn}{opt_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
+            "<div class=\"card\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span>{source_badge}{ram_badge}{mode_badge}<label class=\"tog\"><input type=\"checkbox\" data-toggle=\"{id}\" {checked}> Enabled</label></div><div class=\"desc\">{desc}</div><div class=\"meta\">ID: {id}</div><div class=\"meta\">Path: {path}</div><div class=\"acts\">{popup_btn}{action_btn}{opt_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
         ));
     }
+    let heavy_active = entries
+        .iter()
+        .filter(|e| e.enabled && e.ram_impact == "all_sites")
+        .count();
+    let pause_heavy_btn = if !incognito && heavy_active > 0 {
+        format!(
+            "<button class=\"btn\" id=\"pause-heavy\" title=\"Disable all-sites extensions to save per-tab RAM\">Pause {heavy_active} high-RAM</button>"
+        )
+    } else {
+        String::new()
+    };
     let empty = if entries.is_empty() {
         "<div class=\"empty\">No Chrome extensions loaded yet. Click <b>Sync from Chrome</b> above or load an unpacked extension folder containing <code>manifest.json</code>.</div>"
     } else {
@@ -1877,12 +1898,13 @@ pub fn extensions_html(
           <div class="sync-info"><b>Sync from Google Chrome</b><span>Import installed extensions directly from your Chrome profiles on this PC.</span></div>
           <select id="chrome-prof">{prof_opts}</select>
           <button class="btn pri" id="sync-chrome">Sync Chrome Extensions</button>
+          {pause_heavy_btn}
         </div>
         <div class="loader">
-          <input id="ext-path" placeholder="Path to unpacked Chrome extension folder (manifest.json) or .zip package">
+          <input id="ext-path" placeholder="Chrome Web Store URL / ID, unpacked folder path, or .crx / .zip file">
           <button class="btn" id="pick">Browse folder&hellip;</button>
-          <button class="btn" id="pick-zip">Install .zip&hellip;</button>
-          <button class="btn pri" id="load">Load</button>
+          <button class="btn" id="pick-zip">Install .crx / .zip&hellip;</button>
+          <button class="btn pri" id="load">Install</button>
         </div>"#
         )
     };
@@ -1910,6 +1932,8 @@ pub fn extensions_html(
   .name {{ font-weight:600; font-size:15px; }}
   .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--omni); color:var(--fg2); }}
   .badge.src {{ background:var(--accent-soft); color:var(--accent); font-weight:500; }}
+  .badge.ram-high {{ background:var(--warn-bg); color:var(--warn-fg); font-weight:500; }}
+  .badge.ram-light {{ background:var(--accent-soft); color:var(--accent); font-weight:500; }}
   .tog {{ margin-left:auto; display:flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; }}
   .tog input {{ accent-color:var(--accent); }}
   .desc {{ color:var(--fg2); font-size:13px; }}
@@ -1938,6 +1962,8 @@ pub fn extensions_html(
   const syncBtn = document.getElementById('sync-chrome');
   const profSel = document.getElementById('chrome-prof');
   if (syncBtn && profSel) syncBtn.onclick = () => post({{ c: 'ext_sync_chrome', s: profSel.value }});
+  const pauseHeavy = document.getElementById('pause-heavy');
+  if (pauseHeavy) pauseHeavy.onclick = () => post({{ c: 'ext_pause_heavy' }});
   const pick = document.getElementById('pick');
   if (pick) pick.onclick = () => post({{ c: 'ext_pick' }});
   const pickZip = document.getElementById('pick-zip');
@@ -1956,6 +1982,9 @@ pub fn extensions_html(
   }});
   document.querySelectorAll('[data-open-id]').forEach(el => {{
     el.onclick = () => post({{ c: 'ext_open', s: el.getAttribute('data-open-id'), u: el.getAttribute('data-open-page'), b: el.getAttribute('data-open-popup') === '1' }});
+  }});
+  document.querySelectorAll('[data-run-action]').forEach(el => {{
+    el.onclick = () => post({{ c: 'ext_action', s: el.getAttribute('data-run-action') }});
   }});
 </script>
 </body></html>"#,
@@ -2247,6 +2276,8 @@ pub fn shortcuts_html(pal: &ThemePalette) -> String {
   <tr><td><kbd>Alt</kbd>+<kbd>Enter</kbd></td><td>Open address bar URL in new tab</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>R</kbd> / <kbd>F5</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd></td><td>Reload / Hard reload</td></tr>
   <tr><td><kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Alt</kbd>+<kbd>Right</kbd></td><td>Back / Forward</td></tr>
+  <tr><td><kbd>Mouse MB4</kbd> / <kbd>Mouse MB5</kbd></td><td>Back / Forward</td></tr>
+  <tr><td><kbd>Middle-click (MB3)</kbd></td><td>Close tab / Open bookmark or Home in new tab</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd></td><td>Zoom in / out / reset</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>H</kbd></td><td>History</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>J</kbd></td><td>Downloads</td></tr>
@@ -3027,6 +3058,7 @@ mod tests {
             enabled: true,
             source: Some("Chrome (<Work>)".into()),
             chrome_id: None,
+            ram_impact: "all_sites".into(),
         }];
         let profs = vec![ChromeProfileInfo {
             dir_name: "Profile 1".into(),
@@ -3269,6 +3301,9 @@ mod tests {
             ">F5<",
             ">Left<",
             ">Right<",
+            ">Mouse MB4<",
+            ">Mouse MB5<",
+            ">Middle-click (MB3)<",
             ">H<",
             ">J<",
             ">S<",

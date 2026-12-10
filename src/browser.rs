@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Fullscreen, Theme as WinitTheme, Window, WindowId};
 use wry::dpi::{LogicalPosition, LogicalSize as WrySize};
@@ -21,11 +21,14 @@ use crate::adblock::{
     FilterEngine, COSMETIC_JS, GPC_JS, fast_http_host, host_is_whitelisted,
 };
 use crate::chrome_sync::discover_chrome_data;
-use crate::cmd::{Cmd, PreparedChromeExt, dispatch_content, dispatch_ui_for_window};
+use crate::cmd::{
+    Cmd, PreparedChromeExt, dispatch_content, dispatch_ext_popup, dispatch_ui_for_window,
+};
 use crate::extensions::{
-    ChromeProfileInfo, ExtensionRecord, clean_local_path, discover_chrome_extensions,
-    extension_page_url, inspect_extension_dir, list_chrome_profiles, resolve_extension_root,
-    stage_chrome_extension_copy,
+    ChromeProfileInfo, ExtensionRecord, chrome_web_store_crx_url, clean_local_path,
+    discover_chrome_extensions, ensure_staged_action_hook, extension_page_url,
+    inspect_extension_dir, list_chrome_profiles, parse_chrome_store_extension_id,
+    resolve_extension_root, stage_chrome_extension_copy, write_crx_as_zip,
 };
 use crate::pages::{
     ErrorEntry, HTTP_WARN_JS, InternalState, ReaderArticle, TaskTabEntry, WarningEntry,
@@ -36,7 +39,7 @@ use crate::pages::{
 use crate::pages::HOTKEY_JS;
 use crate::qr::qr_svg;
 use crate::security::{
-    Sec, assess, google_search_url, host_of, is_nav_url, lens_url, normalize_with,
+    Sec, assess, encode_query, google_search_url, host_of, is_nav_url, lens_url, normalize_with,
     omnibox_rank, safe_title, sanitize_bookmark_url, sanitize_home_url,
     sanitize_search_url, threat, translate_label, translate_url_to, trunc_label,
 };
@@ -126,6 +129,7 @@ struct BrowserWindow {
     fullscreen: bool,
     ext_popup: Option<WebView>,
     ext_popup_key: Option<(String, String)>,
+    ext_action_runner: Option<WebView>,
     incognito: bool,
     tabs: Vec<Tab>,
     active: u64,
@@ -282,6 +286,7 @@ impl BrowserWindow {
     fn close_ext_popup(&mut self) {
         self.ext_popup = None;
         self.ext_popup_key = None;
+        self.ext_action_runner = None;
     }
 
     fn layout(&self, settings: &Settings) {
@@ -1336,6 +1341,8 @@ impl App {
             js.push('\n');
         }
         js.push_str(HTTP_WARN_JS);
+        js.push('\n');
+        js.push_str(EXT_BRIDGE_JS);
         js
     }
 
@@ -2730,6 +2737,7 @@ impl App {
             fullscreen: false,
             ext_popup: None,
             ext_popup_key: None,
+            ext_action_runner: None,
             incognito,
             tabs: Vec::new(),
             active: 0,
@@ -2896,6 +2904,20 @@ impl ApplicationHandler<Cmd> for App {
             WindowEvent::Resized(_) => {
                 if let Some(w) = self.windows.iter().find(|w| w.winit_id == id) {
                     w.layout(&self.settings);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: btn @ (MouseButton::Back | MouseButton::Forward),
+                ..
+            } => {
+                if let Some(tok) = self.windows.iter().find(|w| w.winit_id == id).map(|w| w.token) {
+                    let cmd = if btn == MouseButton::Back {
+                        Cmd::Back
+                    } else {
+                        Cmd::Forward
+                    };
+                    self.user_event(event_loop, Cmd::ForWindow(tok, Box::new(cmd)));
                 }
             }
             WindowEvent::CloseRequested => {
@@ -5907,12 +5929,83 @@ impl ApplicationHandler<Cmd> for App {
                 }
                 let raw = path_str.trim().trim_matches('"');
                 let src_path = Path::new(raw);
-                if src_path.is_file()
-                    && src_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                if !src_path.exists()
+                    && let Some(store_id) = parse_chrome_store_extension_id(raw)
                 {
+                    let Some(crx_url) = chrome_web_store_crx_url(&store_id) else {
+                        return;
+                    };
+                    let profile_name = self.active_profile.clone();
+                    let dest = extensions_dir_for(&profile_name).join(format!("store-{store_id}"));
+                    self.extensions_status =
+                        format!("Downloading Chrome Web Store extension {store_id}...");
+                    self.refresh_extensions_pages();
+                    if let Some(proxy) = self.proxy.clone() {
+                        std::thread::spawn(move || {
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let temp_crx =
+                                std::env::temp_dir().join(format!("rc-store-{store_id}-{ts}.crx"));
+                            let temp_zip =
+                                std::env::temp_dir().join(format!("rc-store-{store_id}-{ts}.zip"));
+                            let mut cmd = Command::new("powershell.exe");
+                            cmd.args([
+                                "-NoProfile",
+                                "-STA",
+                                "-Command",
+                                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:RC_CRX_URL -OutFile $env:RC_CRX_DST -MaximumRedirection 5 -TimeoutSec 45 -UseBasicParsing",
+                            ])
+                            .env("RC_CRX_URL", &crx_url)
+                            .env("RC_CRX_DST", &temp_crx);
+                            #[cfg(target_os = "windows")]
+                            {
+                                use std::os::windows::process::CommandExt;
+                                cmd.creation_flags(0x0800_0000);
+                            }
+                            let dl_ok = cmd.output().is_ok_and(|o| o.status.success())
+                                && temp_crx.is_file();
+                            if !dl_ok {
+                                let _ = std::fs::remove_file(&temp_crx);
+                                let _ = proxy.send_event(Cmd::ExtensionStatus(format!(
+                                    "Failed to download Chrome Web Store extension {store_id}."
+                                )));
+                                return;
+                            }
+                            let unwrap_res = write_crx_as_zip(&temp_crx, &temp_zip);
+                            let _ = std::fs::remove_file(&temp_crx);
+                            if let Err(e) = unwrap_res {
+                                let _ = std::fs::remove_file(&temp_zip);
+                                let _ = proxy.send_event(Cmd::ExtensionStatus(e));
+                                return;
+                            }
+                            if dest.exists() {
+                                let _ = std::fs::remove_dir_all(&dest);
+                            }
+                            let extract_res = extract_zip_into_dir(&temp_zip, &dest);
+                            let _ = std::fs::remove_file(&temp_zip);
+                            match extract_res {
+                                Ok(root) => {
+                                    let _ = proxy.send_event(Cmd::ExtensionStoreReady {
+                                        dir: root.to_string_lossy().to_string(),
+                                        store_id,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = proxy.send_event(Cmd::ExtensionStatus(e));
+                                }
+                            }
+                        });
+                    }
+                    return;
+                }
+                let ext_kind = src_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase());
+                if src_path.is_file() && matches!(ext_kind.as_deref(), Some("zip" | "crx")) {
+                    let is_crx = ext_kind.as_deref() == Some("crx");
                     let profile_name = self.active_profile.clone();
                     let stem = sanitize_name(
                         src_path
@@ -5920,7 +6013,11 @@ impl ApplicationHandler<Cmd> for App {
                             .and_then(|s| s.to_str())
                             .unwrap_or("extension"),
                     );
-                    let zip_src = clean_local_path(&src_path.canonicalize().unwrap_or_else(|_| src_path.to_path_buf()));
+                    let src_file = clean_local_path(
+                        &src_path
+                            .canonicalize()
+                            .unwrap_or_else(|_| src_path.to_path_buf()),
+                    );
                     let mut dest = extensions_dir_for(&profile_name).join(&stem);
                     if dest.exists() {
                         let ts = SystemTime::now()
@@ -5931,45 +6028,34 @@ impl ApplicationHandler<Cmd> for App {
                     }
                     if let Some(proxy) = self.proxy.clone() {
                         std::thread::spawn(move || {
-                            if std::fs::create_dir_all(&dest).is_err() {
-                                let _ = proxy.send_event(Cmd::ExtensionStatus(
-                                    "Failed to create extension directory.".into(),
-                                ));
-                                return;
-                            }
-                            let mut cmd = Command::new("powershell.exe");
-                            cmd.args([
-                                "-NoProfile",
-                                "-STA",
-                                "-Command",
-                                "Expand-Archive -LiteralPath $env:RC_ZIP_SRC -DestinationPath $env:RC_ZIP_DST -Force",
-                            ])
-                            .env("RC_ZIP_SRC", &zip_src)
-                            .env("RC_ZIP_DST", &dest);
-                            #[cfg(target_os = "windows")]
-                            {
-                                use std::os::windows::process::CommandExt;
-                                cmd.creation_flags(0x0800_0000);
-                            }
-                            match cmd.output() {
-                                Ok(o) if o.status.success() => {
-                                    if let Some(root) = resolve_extension_root(&dest) {
-                                        let clean = clean_local_path(&root);
-                                        let _ = proxy.send_event(Cmd::InstallExtension(
-                                            clean.to_string_lossy().to_string(),
-                                        ));
-                                    } else {
-                                        let _ = std::fs::remove_dir_all(&dest);
-                                        let _ = proxy.send_event(Cmd::ExtensionStatus(
-                                            "ZIP archive does not contain manifest.json.".into(),
-                                        ));
-                                    }
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let temp_zip = if is_crx {
+                                let tz = std::env::temp_dir()
+                                    .join(format!("rc-crx-{stem}-{ts}.zip"));
+                                if let Err(e) = write_crx_as_zip(&src_file, &tz) {
+                                    let _ = proxy.send_event(Cmd::ExtensionStatus(e));
+                                    return;
                                 }
-                                _ => {
-                                    let _ = std::fs::remove_dir_all(&dest);
-                                    let _ = proxy.send_event(Cmd::ExtensionStatus(
-                                        "Failed to extract ZIP extension archive.".into(),
+                                Some(tz)
+                            } else {
+                                None
+                            };
+                            let zip_path = temp_zip.as_deref().unwrap_or(&src_file);
+                            let res = extract_zip_into_dir(zip_path, &dest);
+                            if let Some(tz) = &temp_zip {
+                                let _ = std::fs::remove_file(tz);
+                            }
+                            match res {
+                                Ok(root) => {
+                                    let _ = proxy.send_event(Cmd::InstallExtension(
+                                        root.to_string_lossy().to_string(),
                                     ));
+                                }
+                                Err(e) => {
+                                    let _ = proxy.send_event(Cmd::ExtensionStatus(e));
                                 }
                             }
                         });
@@ -6004,6 +6090,46 @@ impl ApplicationHandler<Cmd> for App {
                 }
                 return;
             }
+            Cmd::ExtensionStoreReady { dir, store_id } => {
+                if self.is_incognito() {
+                    return;
+                }
+                let src_path = Path::new(&dir);
+                match inspect_extension_dir(src_path) {
+                    Ok(info) => {
+                        let canon = clean_local_path(
+                            &src_path
+                                .canonicalize()
+                                .unwrap_or_else(|_| src_path.to_path_buf()),
+                        );
+                        #[cfg(target_os = "windows")]
+                        if let Some(wv) = self.any_webview()
+                            && let Some(proxy) = self.proxy.clone()
+                        {
+                            install_webview_extension(
+                                wv,
+                                &canon,
+                                info,
+                                Some((store_id, "Chrome Web Store".into())),
+                                None,
+                                proxy,
+                            );
+                        }
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            let _ = (info, store_id);
+                            self.extensions_status =
+                                "Chrome extensions require Windows WebView2 runtime.".into();
+                            self.refresh_extensions_pages();
+                        }
+                    }
+                    Err(e) => {
+                        self.extensions_status = e;
+                        self.refresh_extensions_pages();
+                    }
+                }
+                return;
+            }
             Cmd::PickExtensionDir => {
                 if !self.is_incognito()
                     && let Some(proxy) = self.proxy.clone()
@@ -6021,7 +6147,7 @@ impl ApplicationHandler<Cmd> for App {
                     && let Some(proxy) = self.proxy.clone()
                 {
                     pick_windows_path(
-                        "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'Chrome Extension ZIP (*.zip)|*.zip'; $f.Title = 'Select Chrome Extension .zip archive'; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }",
+                        "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'Chrome Extensions (*.crx;*.zip)|*.crx;*.zip'; $f.Title = 'Select Chrome Extension .crx or .zip package'; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }",
                         proxy,
                         Cmd::ExtensionPicked,
                     );
@@ -6060,6 +6186,44 @@ impl ApplicationHandler<Cmd> for App {
                         id,
                         enabled,
                         self.extensions.clone(),
+                        proxy,
+                    );
+                }
+                return;
+            }
+            Cmd::PauseHeavyExtensions => {
+                if self.is_incognito() {
+                    return;
+                }
+                let heavy_ids: HashSet<String> = self
+                    .extensions
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .filter(|r| {
+                        r.ram_impact == "all_sites"
+                            || (r.ram_impact.is_empty()
+                                && !r.path.is_empty()
+                                && inspect_extension_dir(Path::new(&r.path))
+                                    .is_ok_and(|info| info.ram_impact == "all_sites"))
+                    })
+                    .map(|r| r.id.clone())
+                    .collect();
+                if heavy_ids.is_empty() {
+                    self.extensions_status = "No active high-RAM (all-sites) extensions to pause.".into();
+                    self.refresh_extensions_pages();
+                    return;
+                }
+                #[cfg(target_os = "windows")]
+                if let Some(wv) = self.any_webview()
+                    && let Some(proxy) = self.proxy.clone()
+                {
+                    let count = heavy_ids.len();
+                    toggle_webview_extensions_batch(
+                        wv,
+                        heavy_ids,
+                        false,
+                        self.extensions.clone(),
+                        Some(format!("Paused {count} high-RAM (all-sites) extension(s).")),
                         proxy,
                     );
                 }
@@ -6138,6 +6302,8 @@ impl ApplicationHandler<Cmd> for App {
                 let pal = compute_palette(&self.settings.theme, &self.settings.theme_color, inco);
                 let p_nav = self.proxy.clone();
                 let p_nav2 = self.proxy.clone();
+                let p_ipc = self.proxy.clone();
+                let ipc_url = url.clone();
                 let env_hw_accel = self.env_hw_accel;
                 let env_language = self.env_language.clone();
                 let build_res = {
@@ -6148,6 +6314,18 @@ impl ApplicationHandler<Cmd> for App {
                         .with_accept_first_mouse(true)
                         .with_devtools(true)
                         .with_incognito(inco)
+                        .with_initialization_script(EXT_BRIDGE_JS)
+                        .with_ipc_handler(move |req: HttpRequest<String>| {
+                            if let Some(ref px) = p_ipc {
+                                let src = req.uri().to_string();
+                                let effective = if src.to_ascii_lowercase().starts_with("chrome-extension://") {
+                                    src
+                                } else {
+                                    ipc_url.clone()
+                                };
+                                dispatch_ext_popup(px, win_token, &effective, req.body());
+                            }
+                        })
                         .with_navigation_handler(move |nav_url: String| {
                             let low = nav_url.trim().to_ascii_lowercase();
                             if low.starts_with("chrome-extension://")
@@ -6286,6 +6464,197 @@ impl ApplicationHandler<Cmd> for App {
                 }
                 return;
             }
+            Cmd::CloseActionRunner => {
+                if let Some(bw) = self.win_mut() {
+                    bw.ext_action_runner = None;
+                }
+                return;
+            }
+            Cmd::RunExtensionAction(ext_id) => {
+                if self.is_incognito() {
+                    return;
+                }
+                let Some(ext) = self
+                    .extensions
+                    .iter()
+                    .find(|e| e.enabled && e.id == ext_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                if let Some(pop) = ext.popup_path.clone()
+                    && let Some(proxy) = &self.proxy
+                {
+                    let _ = proxy.send_event(Cmd::OpenExtensionPage {
+                        id: ext.id,
+                        path: pop,
+                        popup: true,
+                    });
+                    return;
+                }
+                let staged = !ext.path.is_empty() && Path::new(&ext.path).is_dir();
+                if staged && ensure_staged_action_hook(Path::new(&ext.path)).unwrap_or(false)
+                    && Path::new(&ext.path).join("rc_action_runner.html").is_file()
+                    && let Some((window, win_token)) = self.win().map(|bw| (bw.window.clone(), bw.token))
+                {
+                    let active_tab_json = self
+                        .win()
+                        .and_then(|w| {
+                            let idx = w.tabs.iter().position(|t| t.id == w.active)?;
+                            let t = &w.tabs[idx];
+                            Some(ext_tab_json(t, idx, w.token, true))
+                        })
+                        .unwrap_or_else(|| serde_json::json!({"active": true, "url": ""}));
+                    let encoded_tab = encode_query(&active_tab_json.to_string());
+                    let Some(base_url) = extension_page_url(&ext.id, "rc_action_runner.html") else {
+                        return;
+                    };
+                    let runner_url = format!("{base_url}?tab={encoded_tab}");
+                    let env_hw_accel = self.env_hw_accel;
+                    let env_language = self.env_language.clone();
+                    let p_ipc = self.proxy.clone();
+                    let ipc_url = base_url.clone();
+                    let built = {
+                        let ctx = self.ensure_ctx(false);
+                        let mut b = WebViewBuilder::new_with_web_context(ctx)
+                            .with_url(&runner_url)
+                            .with_bounds(rect(0.0, 0.0, 1.0, 1.0))
+                            .with_visible(false)
+                            .with_devtools(false)
+                            .with_ipc_handler(move |req: HttpRequest<String>| {
+                                if let Some(ref px) = p_ipc {
+                                    dispatch_ext_popup(px, win_token, &ipc_url, req.body());
+                                }
+                            });
+                        #[cfg(target_os = "windows")]
+                        {
+                            b = b
+                                .with_https_scheme(true)
+                                .with_browser_extensions_enabled(true)
+                                .with_additional_browser_args(browser_additional_args(
+                                    env_hw_accel,
+                                    &env_language,
+                                ));
+                        }
+                        b.build_as_child(&*window).ok()
+                    };
+                    if let Some(wv) = built {
+                        if let Some(bw) = self.win_mut() {
+                            bw.ext_action_runner = Some(wv);
+                        }
+                        if let Some(proxy) = self.proxy.clone() {
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(1600));
+                                let _ = proxy.send_event(Cmd::ForWindow(
+                                    win_token,
+                                    Box::new(Cmd::CloseActionRunner),
+                                ));
+                            });
+                        }
+                        self.extensions_status = format!("Triggered action for '{}'.", ext.name);
+                        self.refresh_extensions_pages();
+                        return;
+                    }
+                }
+                if let Some(opt) = ext.options_path
+                    && let Some(proxy) = &self.proxy
+                {
+                    let _ = proxy.send_event(Cmd::OpenExtensionPage {
+                        id: ext.id,
+                        path: opt,
+                        popup: false,
+                    });
+                } else {
+                    self.extensions_status = format!(
+                        "'{}' runs automatically in the background (no action page).",
+                        ext.name
+                    );
+                    self.refresh_extensions_pages();
+                }
+                return;
+            }
+            Cmd::ExtBridgeReply {
+                target_tab_id,
+                req_id,
+                ok,
+                payload,
+            } => {
+                if req_id == 0 {
+                    return;
+                }
+                let js = format!(
+                    "window.__rcExtReply && window.__rcExtReply({req_id}, {}, {});",
+                    if ok { "true" } else { "false" },
+                    payload
+                );
+                if target_tab_id == 0 {
+                    if let Some(pop) = self.win().and_then(|w| w.ext_popup.as_ref()) {
+                        let _ = pop.evaluate_script(&js);
+                    }
+                } else if let Some(wv) = self.tab(target_tab_id).and_then(|t| t.webview.as_ref()) {
+                    let _ = wv.evaluate_script(&js);
+                }
+                return;
+            }
+            Cmd::ExtBridgeRequest {
+                source_tab_id,
+                ext_id,
+                req_id,
+                op,
+                args,
+            } => {
+                let win_tok = self.current_win;
+                let reply = |proxy: &Option<EventLoopProxy<Cmd>>,
+                             ok: bool,
+                             payload: serde_json::Value| {
+                    if req_id == 0 {
+                        return;
+                    }
+                    if let Some(px) = proxy {
+                        let _ = px.send_event(Cmd::ForWindow(
+                            win_tok,
+                            Box::new(Cmd::ExtBridgeReply {
+                                target_tab_id: source_tab_id,
+                                req_id,
+                                ok,
+                                payload,
+                            }),
+                        ));
+                    }
+                };
+                let allowed_ext = !self.is_incognito()
+                    && self.extensions.iter().any(|e| {
+                        e.enabled
+                            && (e.id.eq_ignore_ascii_case(&ext_id)
+                                || e.chrome_id
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case(&ext_id)))
+                    });
+                if !allowed_ext {
+                    reply(
+                        &self.proxy,
+                        false,
+                        serde_json::json!({ "error": "Extension is not enabled in this profile" }),
+                    );
+                    return;
+                }
+                if op == "action.done" {
+                    if let Some(bw) = self.win_mut() {
+                        bw.ext_action_runner = None;
+                    }
+                    let count = args.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let err = args.get("error").and_then(|x| x.as_str()).unwrap_or("");
+                    if count > 0 {
+                        self.extensions_status = format!("Action triggered ({count} listener).");
+                    } else if !err.is_empty() {
+                        self.extensions_status = format!("Action bridge note: {err}");
+                    }
+                    self.refresh_extensions_pages();
+                    return;
+                }
+                self.handle_ext_bridge_op(event_loop, source_tab_id, req_id, &op, &args);
+                return;
+            }
             Cmd::SyncChromeExtensions(profile_filter) => {
                 if self.is_incognito() {
                     return;
@@ -6379,6 +6748,780 @@ impl ApplicationHandler<Cmd> for App {
     }
 }
 
+impl App {
+    fn handle_ext_bridge_op(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        source_tab_id: u64,
+        req_id: u64,
+        op: &str,
+        args: &serde_json::Value,
+    ) {
+        let win_tok = self.current_win;
+        let send_reply = |proxy: &Option<EventLoopProxy<Cmd>>, ok: bool, payload: serde_json::Value| {
+            if req_id == 0 {
+                return;
+            }
+            if let Some(px) = proxy {
+                let _ = px.send_event(Cmd::ForWindow(
+                    win_tok,
+                    Box::new(Cmd::ExtBridgeReply {
+                        target_tab_id: source_tab_id,
+                        req_id,
+                        ok,
+                        payload,
+                    }),
+                ));
+            }
+        };
+
+        match op {
+            "tabs.query" => {
+                let want_active = args.get("active").and_then(|x| x.as_bool());
+                let want_pinned = args.get("pinned").and_then(|x| x.as_bool());
+                let want_cur_win = args.get("currentWindow").and_then(|x| x.as_bool());
+                let want_win_id = args.get("windowId").and_then(|x| x.as_u64());
+                let want_url = args.get("url").and_then(|x| x.as_str());
+                let mut out = Vec::new();
+                for w in &self.windows {
+                    if w.incognito {
+                        continue;
+                    }
+                    if let Some(wid) = want_win_id
+                        && w.token != wid
+                    {
+                        continue;
+                    }
+                    if want_cur_win == Some(true) && w.token != win_tok {
+                        continue;
+                    }
+                    for (idx, t) in w.tabs.iter().enumerate() {
+                        let is_act = t.id == w.active;
+                        if let Some(a) = want_active
+                            && is_act != a
+                        {
+                            continue;
+                        }
+                        if let Some(p) = want_pinned
+                            && t.pinned != p
+                        {
+                            continue;
+                        }
+                        if let Some(pat) = want_url
+                            && !ext_url_matches(&t.url, pat)
+                        {
+                            continue;
+                        }
+                        out.push(ext_tab_json(t, idx, w.token, is_act));
+                    }
+                }
+                send_reply(&self.proxy, true, serde_json::Value::Array(out));
+            }
+            "tabs.get" => {
+                let target_id = args.get("tabId").and_then(|x| x.as_u64());
+                let found = self.win().and_then(|w| {
+                    let pos = if let Some(tid) = target_id {
+                        w.tabs.iter().position(|t| t.id == tid)?
+                    } else {
+                        w.tabs.iter().position(|t| t.id == w.active)?
+                    };
+                    let t = &w.tabs[pos];
+                    Some(ext_tab_json(t, pos, w.token, t.id == w.active))
+                });
+                match found {
+                    Some(val) => send_reply(&self.proxy, true, val),
+                    None => send_reply(
+                        &self.proxy,
+                        false,
+                        serde_json::json!({ "error": "Tab not found" }),
+                    ),
+                }
+            }
+            "tabs.getCurrent" => {
+                if source_tab_id == 0 {
+                    send_reply(&self.proxy, true, serde_json::Value::Null);
+                    return;
+                }
+                let found = self.win().and_then(|w| {
+                    let pos = w.tabs.iter().position(|t| t.id == source_tab_id)?;
+                    let t = &w.tabs[pos];
+                    Some(ext_tab_json(t, pos, w.token, t.id == w.active))
+                });
+                send_reply(
+                    &self.proxy,
+                    true,
+                    found.unwrap_or(serde_json::Value::Null),
+                );
+            }
+            "tabs.create" => {
+                let raw_url = args
+                    .get("url")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let pinned = args.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false);
+                let url_opt = if raw_url.is_empty() {
+                    None
+                } else if is_nav_url(raw_url)
+                    || raw_url.to_ascii_lowercase().starts_with("chrome-extension://")
+                {
+                    Some(raw_url)
+                } else {
+                    send_reply(
+                        &self.proxy,
+                        false,
+                        serde_json::json!({ "error": "URL scheme not allowed" }),
+                    );
+                    return;
+                };
+                if let Some(new_id) = self.open_tab(event_loop, url_opt, pinned, None) {
+                    self.save_session();
+                    let tab_val = self
+                        .win()
+                        .and_then(|w| {
+                            let pos = w.tabs.iter().position(|t| t.id == new_id)?;
+                            Some(ext_tab_json(&w.tabs[pos], pos, w.token, new_id == w.active))
+                        })
+                        .unwrap_or_else(|| serde_json::json!({ "id": new_id }));
+                    send_reply(&self.proxy, true, tab_val);
+                } else {
+                    send_reply(
+                        &self.proxy,
+                        false,
+                        serde_json::json!({ "error": "Failed to open tab" }),
+                    );
+                }
+            }
+            "tabs.update" => {
+                let target_id = args
+                    .get("tabId")
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| self.win().map(|w| w.active));
+                let Some(tid) = target_id else {
+                    send_reply(
+                        &self.proxy,
+                        false,
+                        serde_json::json!({ "error": "No target tab" }),
+                    );
+                    return;
+                };
+                if let Some(url) = args.get("url").and_then(|x| x.as_str()).map(str::trim) {
+                    if is_nav_url(url)
+                        || url.to_ascii_lowercase().starts_with("chrome-extension://")
+                    {
+                        if let Some(wv) = self.tab(tid).and_then(|t| t.webview.as_ref()) {
+                            let _ = wv.load_url(url);
+                        }
+                    } else {
+                        send_reply(
+                            &self.proxy,
+                            false,
+                            serde_json::json!({ "error": "URL scheme not allowed" }),
+                        );
+                        return;
+                    }
+                }
+                if args.get("active").and_then(|x| x.as_bool()) == Some(true) {
+                    self.activate(tid);
+                }
+                if let Some(pin) = args.get("pinned").and_then(|x| x.as_bool())
+                    && let Some(t) = self.tab_mut(tid)
+                {
+                    t.pinned = pin;
+                    self.dirty_session = true;
+                    self.sync_ui();
+                }
+                let val = self
+                    .win()
+                    .and_then(|w| {
+                        let pos = w.tabs.iter().position(|t| t.id == tid)?;
+                        Some(ext_tab_json(&w.tabs[pos], pos, w.token, tid == w.active))
+                    })
+                    .unwrap_or(serde_json::Value::Null);
+                send_reply(&self.proxy, true, val);
+            }
+            "tabs.reload" => {
+                let target_id = args
+                    .get("tabId")
+                    .and_then(|x| x.as_u64())
+                    .or_else(|| self.win().map(|w| w.active));
+                if let Some(tid) = target_id
+                    && let Some(wv) = self.tab(tid).and_then(|t| t.webview.as_ref())
+                {
+                    let _ = wv.reload();
+                }
+                send_reply(&self.proxy, true, serde_json::Value::Null);
+            }
+            "tabs.remove" => {
+                let mut ids = Vec::new();
+                if let Some(one) = args.get("tabIds").and_then(|x| x.as_u64()) {
+                    ids.push(one);
+                } else if let Some(arr) = args.get("tabIds").and_then(|x| x.as_array()) {
+                    for x in arr {
+                        if let Some(id) = x.as_u64() {
+                            ids.push(id);
+                        }
+                    }
+                }
+                for tid in ids {
+                    self.close_tab(tid, event_loop);
+                }
+                send_reply(&self.proxy, true, serde_json::Value::Null);
+            }
+            "windows.getCurrent" | "windows.getLastFocused" => {
+                let populate = args
+                    .get("populate")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                if let Some(w) = self.win() {
+                    send_reply(&self.proxy, true, ext_window_json(w, populate, true));
+                } else {
+                    send_reply(&self.proxy, true, serde_json::Value::Null);
+                }
+            }
+            "windows.getAll" => {
+                let populate = args
+                    .get("populate")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let arr: Vec<serde_json::Value> = self
+                    .windows
+                    .iter()
+                    .filter(|w| !w.incognito)
+                    .map(|w| ext_window_json(w, populate, w.token == win_tok))
+                    .collect();
+                send_reply(&self.proxy, true, serde_json::Value::Array(arr));
+            }
+            "tabs.captureVisibleTab" => {
+                #[cfg(target_os = "windows")]
+                if let Some(wv) = self.active_tab().and_then(|t| t.webview.as_ref())
+                    && let Some(proxy) = self.proxy.clone()
+                {
+                    let ctx = ExtReplyCtx {
+                        win_tok,
+                        tab_id: source_tab_id,
+                        req_id,
+                        proxy,
+                    };
+                    ext_capture_visible_tab(wv, ctx);
+                    return;
+                }
+                send_reply(
+                    &self.proxy,
+                    false,
+                    serde_json::json!({ "error": "Active tab WebView unavailable" }),
+                );
+            }
+            "cookies.getAll" | "cookies.get" | "cookies.set" | "cookies.remove" => {
+                #[cfg(target_os = "windows")]
+                if let Some(tab) = self.active_tab()
+                    && let Some(wv) = tab.webview.as_ref()
+                    && let Some(proxy) = self.proxy.clone()
+                {
+                    let ctx = ExtReplyCtx {
+                        win_tok,
+                        tab_id: source_tab_id,
+                        req_id,
+                        proxy,
+                    };
+                    ext_cookies_op(wv, &tab.url, ctx, op, args);
+                    return;
+                }
+                send_reply(
+                    &self.proxy,
+                    false,
+                    serde_json::json!({ "error": "Active tab WebView unavailable" }),
+                );
+            }
+            _ => {
+                send_reply(
+                    &self.proxy,
+                    false,
+                    serde_json::json!({ "error": format!("Unsupported bridge operation: {op}") }),
+                );
+            }
+        }
+    }
+}
+
+const EXT_BRIDGE_JS: &str = r#"(() => {
+  if (location.protocol !== 'chrome-extension:' || !window.ipc || window.__rcExtBridgeReady) return;
+  window.__rcExtBridgeReady = true;
+  let seq = 1;
+  const pending = new Map();
+  const clearErr = () => {
+    try { if (window.chrome && chrome.runtime) chrome.runtime.lastError = undefined; } catch (_) {}
+  };
+  const setErr = (msg) => {
+    try { if (window.chrome && chrome.runtime) chrome.runtime.lastError = { message: msg }; } catch (_) {}
+  };
+  window.__rcExtReply = (id, ok, payload) => {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    clearTimeout(p.t);
+    if (ok) p.resolve(payload);
+    else p.reject(new Error((payload && payload.error) ? payload.error : String(payload || 'Extension bridge error')));
+  };
+  const invoke = (op, args, cb) => {
+    const id = seq++;
+    const p = new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error('Extension bridge timeout: ' + op));
+      }, 15000);
+      pending.set(id, { resolve, reject, t });
+      try {
+        window.ipc.postMessage(JSON.stringify({ c: 'ext_bridge', req_id: id, op, args: args || {} }));
+      } catch (e) {
+        pending.delete(id);
+        clearTimeout(t);
+        reject(e);
+      }
+    });
+    if (typeof cb === 'function') {
+      return p.then(res => { clearErr(); cb(res); return res; }, err => { setErr(err.message); cb(undefined); });
+    }
+    return p;
+  };
+  const ensureNs = (name) => {
+    if (!window.chrome) window.chrome = {};
+    if (!window.chrome[name]) {
+      try { window.chrome[name] = {}; } catch (_) {}
+    }
+    return window.chrome[name];
+  };
+  const patchFn = (nsName, fnName, impl) => {
+    const ns = ensureNs(nsName);
+    if (!ns) return;
+    try { ns[fnName] = impl; return; } catch (_) {}
+    try { Object.defineProperty(ns, fnName, { value: impl, configurable: true, writable: true }); } catch (_) {}
+  };
+  patchFn('tabs', 'query', (info, cb) => invoke('tabs.query', info || {}, cb));
+  patchFn('tabs', 'get', (tabId, cb) => invoke('tabs.get', { tabId }, cb));
+  patchFn('tabs', 'getCurrent', (cb) => invoke('tabs.getCurrent', {}, cb));
+  patchFn('tabs', 'create', (props, cb) => invoke('tabs.create', props || {}, cb));
+  patchFn('tabs', 'update', (a, b, c) => {
+    if (typeof a === 'number') return invoke('tabs.update', Object.assign({ tabId: a }, b || {}), c);
+    return invoke('tabs.update', a || {}, typeof b === 'function' ? b : c);
+  });
+  patchFn('tabs', 'reload', (a, b, c) => {
+    if (typeof a === 'number') return invoke('tabs.reload', Object.assign({ tabId: a }, typeof b === 'object' ? b : {}), typeof b === 'function' ? b : c);
+    if (typeof a === 'function') return invoke('tabs.reload', {}, a);
+    return invoke('tabs.reload', a || {}, b);
+  });
+  patchFn('tabs', 'remove', (tabIds, cb) => invoke('tabs.remove', { tabIds }, cb));
+  patchFn('tabs', 'captureVisibleTab', (a, b, c) => {
+    if (typeof a === 'function') return invoke('tabs.captureVisibleTab', {}, a);
+    if (typeof b === 'function') return invoke('tabs.captureVisibleTab', typeof a === 'object' ? a : {}, b);
+    return invoke('tabs.captureVisibleTab', typeof b === 'object' ? b : {}, c);
+  });
+  patchFn('windows', 'getCurrent', (a, b) => invoke('windows.getCurrent', typeof a === 'object' ? a : {}, typeof a === 'function' ? a : b));
+  patchFn('windows', 'getLastFocused', (a, b) => invoke('windows.getLastFocused', typeof a === 'object' ? a : {}, typeof a === 'function' ? a : b));
+  patchFn('windows', 'getAll', (a, b) => invoke('windows.getAll', typeof a === 'object' ? a : {}, typeof a === 'function' ? a : b));
+  patchFn('cookies', 'getAll', (details, cb) => invoke('cookies.getAll', details || {}, cb));
+  patchFn('cookies', 'get', (details, cb) => invoke('cookies.get', details || {}, cb));
+  patchFn('cookies', 'set', (details, cb) => invoke('cookies.set', details || {}, cb));
+  patchFn('cookies', 'remove', (details, cb) => invoke('cookies.remove', details || {}, cb));
+})();
+"#;
+
+fn ext_tab_json(t: &Tab, index: usize, win_id: u64, active: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id": t.id,
+        "index": index,
+        "windowId": win_id,
+        "active": active,
+        "highlighted": active,
+        "pinned": t.pinned,
+        "incognito": false,
+        "status": if t.loading { "loading" } else { "complete" },
+        "title": t.title,
+        "url": t.url,
+        "favIconUrl": t.favicon,
+        "audible": t.audible,
+        "mutedInfo": { "muted": t.muted },
+    })
+}
+
+fn ext_window_json(w: &BrowserWindow, populate: bool, focused: bool) -> serde_json::Value {
+    let (width, height) = w.size();
+    let mut obj = serde_json::json!({
+        "id": w.token,
+        "focused": focused,
+        "incognito": w.incognito,
+        "type": "normal",
+        "state": if w.fullscreen { "fullscreen" } else { "normal" },
+        "width": width as i64,
+        "height": height as i64,
+    });
+    if populate {
+        let tabs: Vec<serde_json::Value> = w
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| ext_tab_json(t, i, w.token, t.id == w.active))
+            .collect();
+        obj["tabs"] = serde_json::Value::Array(tabs);
+    }
+    obj
+}
+
+fn ext_url_matches(tab_url: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat == "<all_urls>" || pat == "*://*/*" {
+        return true;
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        return tab_url.starts_with(prefix);
+    }
+    tab_url == pat
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct ExtReplyCtx {
+    win_tok: u64,
+    tab_id: u64,
+    req_id: u64,
+    proxy: EventLoopProxy<Cmd>,
+}
+
+#[cfg(target_os = "windows")]
+impl ExtReplyCtx {
+    fn send(&self, ok: bool, payload: serde_json::Value) {
+        let _ = self.proxy.send_event(Cmd::ForWindow(
+            self.win_tok,
+            Box::new(Cmd::ExtBridgeReply {
+                target_tab_id: self.tab_id,
+                req_id: self.req_id,
+                ok,
+                payload,
+            }),
+        ));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ext_capture_visible_tab(wv: &WebView, ctx: ExtReplyCtx) {
+    use webview2_com::CapturePreviewCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, GetHGlobalFromStream,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    unsafe {
+        let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) else {
+            ctx.send(false, serde_json::json!({ "error": "Failed to allocate capture stream" }));
+            return;
+        };
+        let st_read = stream.clone();
+        let ctx_done = ctx.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |err| {
+            if let Err(e) = err {
+                ctx_done.send(false, serde_json::json!({ "error": format!("Capture failed: {e}") }));
+                return Ok(());
+            }
+            let Ok(hglob) = GetHGlobalFromStream(&st_read) else {
+                ctx_done.send(false, serde_json::json!({ "error": "Could not read capture stream" }));
+                return Ok(());
+            };
+            let sz = GlobalSize(hglob);
+            let ptr = GlobalLock(hglob) as *const u8;
+            if ptr.is_null() || sz == 0 {
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(hglob);
+                }
+                ctx_done.send(false, serde_json::json!({ "error": "Empty screenshot capture" }));
+                return Ok(());
+            }
+            let bytes = std::slice::from_raw_parts(ptr, sz);
+            let data_url = format!("data:image/png;base64,{}", encode_base64(bytes));
+            let _ = GlobalUnlock(hglob);
+            ctx_done.send(true, serde_json::Value::String(data_url));
+            Ok(())
+        }));
+        if let Err(e) = wv
+            .webview()
+            .CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, &stream, &handler)
+        {
+            ctx.send(false, serde_json::json!({ "error": format!("CapturePreview error: {e}") }));
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_cookie_target_url(args: &serde_json::Value, active_url: &str) -> Option<String> {
+    if let Some(u) = args.get("url").and_then(|x| x.as_str()).map(str::trim)
+        && is_nav_url(u)
+    {
+        return Some(u.to_string());
+    }
+    if let Some(dom) = args.get("domain").and_then(|x| x.as_str()) {
+        let clean = dom.trim().trim_start_matches('.');
+        if !clean.is_empty() && !clean.contains('/') && !clean.contains(' ') {
+            return Some(format!("https://{clean}/"));
+        }
+    }
+    if is_nav_url(active_url) {
+        return Some(active_url.to_string());
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn ext_cookies_op(
+    wv: &WebView,
+    active_url: &str,
+    ctx: ExtReplyCtx,
+    op: &str,
+    args: &serde_json::Value,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_COOKIE_SAME_SITE_KIND, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+        COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE, COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+        ICoreWebView2_2,
+    };
+    use webview2_com::{GetCookiesCompletedHandler, take_pwstr};
+    use windows_core::{BOOL, HSTRING, Interface, PWSTR};
+
+    let Some(target_url) = resolve_cookie_target_url(args, active_url) else {
+        if op == "cookies.getAll" {
+            ctx.send(true, serde_json::Value::Array(Vec::new()));
+        } else {
+            ctx.send(false, serde_json::json!({ "error": "A valid http(s) URL is required for cookie access" }));
+        }
+        return;
+    };
+
+    unsafe {
+        let Ok(core2) = wv.webview().cast::<ICoreWebView2_2>() else {
+            ctx.send(false, serde_json::json!({ "error": "WebView2 ICoreWebView2_2 unavailable" }));
+            return;
+        };
+        let Ok(cm) = core2.CookieManager() else {
+            ctx.send(false, serde_json::json!({ "error": "CookieManager unavailable" }));
+            return;
+        };
+
+        if op == "cookies.set" {
+            let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let value = args.get("value").and_then(|x| x.as_str()).unwrap_or("");
+            let parsed = url::Url::parse(&target_url).ok();
+            let domain = args
+                .get("domain")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| parsed.as_ref().and_then(|u| u.host_str()).map(str::to_string))
+                .unwrap_or_default();
+            let path = args
+                .get("path")
+                .and_then(|x| x.as_str())
+                .filter(|s| s.starts_with('/'))
+                .unwrap_or("/");
+            let Ok(cookie) = cm.CreateCookie(
+                &HSTRING::from(name),
+                &HSTRING::from(value),
+                &HSTRING::from(domain.as_str()),
+                &HSTRING::from(path),
+            ) else {
+                ctx.send(false, serde_json::json!({ "error": "Failed to create cookie" }));
+                return;
+            };
+            if let Some(exp) = args.get("expirationDate").and_then(|x| x.as_f64()) {
+                let _ = cookie.SetExpires(exp);
+            }
+            if let Some(http_only) = args.get("httpOnly").and_then(|x| x.as_bool()) {
+                let _ = cookie.SetIsHttpOnly(http_only);
+            }
+            if let Some(secure) = args.get("secure").and_then(|x| x.as_bool()) {
+                let _ = cookie.SetIsSecure(secure);
+            }
+            if let Some(ss) = args.get("sameSite").and_then(|x| x.as_str()) {
+                let kind = match ss {
+                    "strict" => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT,
+                    "lax" => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                    "no_restriction" | "none" => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE,
+                    _ => COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX,
+                };
+                let _ = cookie.SetSameSite(kind);
+            }
+            if let Err(e) = cm.AddOrUpdateCookie(&cookie) {
+                ctx.send(false, serde_json::json!({ "error": format!("AddOrUpdateCookie failed: {e}") }));
+                return;
+            }
+            ctx.send(
+                true,
+                serde_json::json!({
+                    "name": name,
+                    "value": value,
+                    "domain": domain,
+                    "path": path,
+                    "storeId": "0"
+                }),
+            );
+            return;
+        }
+
+        if op == "cookies.remove" {
+            let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let _ = cm.DeleteCookies(&HSTRING::from(name), &HSTRING::from(target_url.as_str()));
+            ctx.send(
+                true,
+                serde_json::json!({
+                    "url": target_url,
+                    "name": name,
+                    "storeId": "0"
+                }),
+            );
+            return;
+        }
+
+        let want_name = args
+            .get("name")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let want_domain = args
+            .get("domain")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase());
+        let want_path = args
+            .get("path")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let want_secure = args.get("secure").and_then(|x| x.as_bool());
+        let want_session = args.get("session").and_then(|x| x.as_bool());
+        let single = op == "cookies.get";
+        let ctx_done = ctx.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |err, list_opt| {
+            if let Err(e) = err {
+                ctx_done.send(false, serde_json::json!({ "error": format!("GetCookies failed: {e}") }));
+                return Ok(());
+            }
+            let mut out = Vec::new();
+            if let Some(list) = list_opt {
+                let mut count: u32 = 0;
+                list.Count(&mut count)?;
+                for i in 0..count {
+                    let Ok(ck) = list.GetValueAtIndex(i) else {
+                        continue;
+                    };
+                    let mut p = PWSTR::null();
+                    let _ = ck.Name(&mut p);
+                    let cname = take_pwstr(p);
+                    let mut vp = PWSTR::null();
+                    let _ = ck.Value(&mut vp);
+                    let cval = take_pwstr(vp);
+                    let mut dp = PWSTR::null();
+                    let _ = ck.Domain(&mut dp);
+                    let cdom = take_pwstr(dp);
+                    let mut pp = PWSTR::null();
+                    let _ = ck.Path(&mut pp);
+                    let cpath = take_pwstr(pp);
+                    let mut exp: f64 = 0.0;
+                    let _ = ck.Expires(&mut exp);
+                    let mut http_only = BOOL::default();
+                    let _ = ck.IsHttpOnly(&mut http_only);
+                    let mut secure = BOOL::default();
+                    let _ = ck.IsSecure(&mut secure);
+                    let mut session = BOOL::default();
+                    let _ = ck.IsSession(&mut session);
+                    let mut ss = COREWEBVIEW2_COOKIE_SAME_SITE_KIND::default();
+                    let _ = ck.SameSite(&mut ss);
+
+                    if let Some(ref wn) = want_name
+                        && &cname != wn
+                    {
+                        continue;
+                    }
+                    if let Some(ref wd) = want_domain {
+                        let nd = cdom.trim_start_matches('.').to_ascii_lowercase();
+                        if &nd != wd && !nd.ends_with(&format!(".{wd}")) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref wp) = want_path
+                        && &cpath != wp
+                    {
+                        continue;
+                    }
+                    if let Some(ws) = want_secure
+                        && secure.as_bool() != ws
+                    {
+                        continue;
+                    }
+                    if let Some(wsess) = want_session
+                        && session.as_bool() != wsess
+                    {
+                        continue;
+                    }
+
+                    let ss_str = match ss {
+                        k if k == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT => "strict",
+                        k if k == COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX => "lax",
+                        _ => "no_restriction",
+                    };
+                    let host_only = !cdom.starts_with('.');
+                    let mut item = serde_json::json!({
+                        "name": cname,
+                        "value": cval,
+                        "domain": cdom,
+                        "hostOnly": host_only,
+                        "path": cpath,
+                        "secure": secure.as_bool(),
+                        "httpOnly": http_only.as_bool(),
+                        "sameSite": ss_str,
+                        "session": session.as_bool(),
+                        "storeId": "0",
+                    });
+                    if !session.as_bool() && exp > 0.0 {
+                        item["expirationDate"] = serde_json::json!(exp);
+                    }
+                    out.push(item);
+                }
+            }
+            let payload = if single {
+                out.into_iter().next().unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Array(out)
+            };
+            ctx_done.send(true, payload);
+            Ok(())
+        }));
+        if let Err(e) = cm.GetCookies(&HSTRING::from(target_url.as_str()), &handler) {
+            ctx.send(false, serde_json::json!({ "error": format!("GetCookies error: {e}") }));
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn derive_chrome_user_agent(wv: &WebView) -> Option<String> {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
@@ -6448,6 +7591,7 @@ fn build_tab_from_env(
     let tab_host_nav = tab_host.clone();
     let tab_host_sub = tab_host.clone();
     let allow_internal_nav = Arc::new(AtomicBool::new(allow_internal_initial));
+    #[cfg(not(target_os = "windows"))]
     let allow_internal_nav_cb = allow_internal_nav.clone();
 
     let p1 = env.proxy.clone();
@@ -6494,22 +7638,30 @@ fn build_tab_from_env(
         })
         .with_navigation_handler(move |url: String| {
             if is_internal_webview_url(&url) {
-                let allowed_nav = allow_internal_nav_cb.swap(false, Ordering::Relaxed)
-                    || tab_host_nav.lock().map(|h| h.is_empty()).unwrap_or(false);
-                if !allowed_nav {
-                    return false;
+                #[cfg(target_os = "windows")]
+                {
+                    return true;
                 }
-                ad_nav.store(0, Ordering::Relaxed);
-                if let Ok(mut bd) = blocked_nav.lock() {
-                    bd.clear();
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let allowed_nav = allow_internal_nav_cb.swap(false, Ordering::Relaxed)
+                        || tab_host_nav.lock().map(|h| h.is_empty()).unwrap_or(false);
+                    if !allowed_nav {
+                        return false;
+                    }
+                    ad_nav.store(0, Ordering::Relaxed);
+                    if let Ok(mut bd) = blocked_nav.lock() {
+                        bd.clear();
+                    }
+                    if let Ok(mut th) = tab_host_nav.lock() {
+                        th.clear();
+                    }
+                    let display = from_webview_url(&url).unwrap_or(url);
+                    let _ = p2.send_event(Cmd::UrlChanged(id, display));
+                    return true;
                 }
-                if let Ok(mut th) = tab_host_nav.lock() {
-                    th.clear();
-                }
-                let display = from_webview_url(&url).unwrap_or(url);
-                let _ = p2.send_event(Cmd::UrlChanged(id, display));
-                return true;
             }
+            #[cfg(not(target_os = "windows"))]
             allow_internal_nav_cb.store(false, Ordering::Relaxed);
             if url.to_ascii_lowercase().starts_with("chrome-extension://") {
                 ad_nav.store(0, Ordering::Relaxed);
@@ -6725,6 +7877,14 @@ fn build_tab_from_env(
     let pw_autosave = env.password_autosave;
     let shield_on = env.adblock_flag.load(Ordering::Relaxed);
     let tp_strict = env.third_party_flag.load(Ordering::Relaxed);
+    #[cfg(target_os = "windows")]
+    let (guard_allow, guard_ad, guard_bd, guard_host, guard_proxy) = (
+        allow_internal_nav.clone(),
+        ad_blocked.clone(),
+        blocked_domains.clone(),
+        tab_host.clone(),
+        env.proxy.clone(),
+    );
 
     let wv = builder.build_as_child(&*env.window).ok()?;
     if (env.zoom - 1.0).abs() > 0.001 {
@@ -6734,6 +7894,15 @@ fn build_tab_from_env(
     {
         configure_password_autosave(&wv, pw_autosave);
         configure_tracking_prevention(&wv, shield_on, tp_strict);
+        attach_tab_internal_nav_guard(
+            &wv,
+            id,
+            guard_allow,
+            guard_ad,
+            guard_bd,
+            guard_host,
+            guard_proxy,
+        );
         attach_accelerators(&wv, env.proxy.clone(), env.win_token);
         attach_tab_focus_close_ext_popup(&wv, env.proxy.clone(), env.win_token);
         attach_tab_audio_and_errors(&wv, id, env.proxy.clone());
@@ -6940,6 +8109,76 @@ fn configure_password_autosave(wv: &WebView, enabled: bool) {
 }
 
 #[cfg(target_os = "windows")]
+fn attach_tab_internal_nav_guard(
+    wv: &WebView,
+    tab_id: u64,
+    allow_internal_nav: Arc<AtomicBool>,
+    ad_blocked: Arc<AtomicUsize>,
+    blocked_domains: Arc<Mutex<HashMap<String, usize>>>,
+    tab_host: Arc<Mutex<String>>,
+    proxy: EventLoopProxy<Cmd>,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_NAVIGATION_KIND, COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD,
+        COREWEBVIEW2_NAVIGATION_KIND_RELOAD, ICoreWebView2NavigationStartingEventArgs3,
+    };
+    use webview2_com::{NavigationStartingEventHandler, take_pwstr};
+    use windows_core::{Interface, PWSTR};
+
+    let core = wv.webview();
+    let mut tok: i64 = 0;
+    unsafe {
+        let _ = core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args_opt| {
+                let Some(args) = args_opt else {
+                    return Ok(());
+                };
+                let mut uri_p = PWSTR::null();
+                if args.Uri(&mut uri_p).is_err() {
+                    return Ok(());
+                }
+                let uri = take_pwstr(uri_p);
+                if !is_internal_webview_url(&uri) {
+                    allow_internal_nav.store(false, Ordering::Relaxed);
+                    return Ok(());
+                }
+                let nav_kind = args
+                    .cast::<ICoreWebView2NavigationStartingEventArgs3>()
+                    .ok()
+                    .and_then(|a3| {
+                        let mut k = COREWEBVIEW2_NAVIGATION_KIND::default();
+                        a3.NavigationKind(&mut k).ok().map(|_| k)
+                    });
+                let history_or_reload = matches!(
+                    nav_kind,
+                    Some(k)
+                        if k == COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD
+                            || k == COREWEBVIEW2_NAVIGATION_KIND_RELOAD
+                );
+                let allowed_nav = allow_internal_nav.swap(false, Ordering::Relaxed)
+                    || tab_host.lock().map(|h| h.is_empty()).unwrap_or(false)
+                    || history_or_reload;
+                if !allowed_nav {
+                    let _ = args.SetCancel(true);
+                    return Ok(());
+                }
+                ad_blocked.store(0, Ordering::Relaxed);
+                if let Ok(mut bd) = blocked_domains.lock() {
+                    bd.clear();
+                }
+                if let Ok(mut th) = tab_host.lock() {
+                    th.clear();
+                }
+                let display = from_webview_url(&uri).unwrap_or(uri);
+                let _ = proxy.send_event(Cmd::UrlChanged(tab_id, display));
+                Ok(())
+            })),
+            &mut tok,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn attach_tab_focus_close_ext_popup(wv: &WebView, proxy: EventLoopProxy<Cmd>, win_token: u64) {
     use webview2_com::FocusChangedEventHandler;
     let ctrl = wv.controller();
@@ -7017,6 +8256,12 @@ fn attach_accelerators(wv: &WebView, proxy: EventLoopProxy<Cmd>, win_token: u64)
                     )), // Ctrl(+Shift)+Tab
                     0x25 if alt_down && !ctrl_down => Some(Cmd::Key("back".into())), // Alt+Left
                     0x27 if alt_down && !ctrl_down => Some(Cmd::Key("forward".into())), // Alt+Right
+                    0xA6 if !ctrl_down && !shift_down && !alt_down => {
+                        Some(Cmd::Key("back".into()))
+                    } // BrowserBack (mouse/media key)
+                    0xA7 if !ctrl_down && !shift_down && !alt_down => {
+                        Some(Cmd::Key("forward".into()))
+                    } // BrowserForward (mouse/media key)
                     0xBB | 0x6B if mod_only => Some(Cmd::Key("zoom_in".into())), // Ctrl++
                     0xBD | 0x6D if mod_only => Some(Cmd::Key("zoom_out".into())), // Ctrl+-
                     0x30 | 0x60 if mod_only => Some(Cmd::Key("zoom_reset".into())), // Ctrl+0
@@ -7863,8 +9108,12 @@ fn sync_profile_extensions_list(
                         updated.manifest_version = info.manifest_version;
                         updated.popup_path = info.popup_path;
                         updated.options_path = info.options_path;
+                        updated.ram_impact = info.ram_impact;
                     } else if !name.is_empty() && updated.name.starts_with("__MSG_") {
                         updated.name = name;
+                    }
+                    if updated.ram_impact.is_empty() {
+                        updated.ram_impact = "background".into();
                     }
                     updated.enabled = enabled;
                     matched_ids.insert(updated.id.clone());
@@ -7886,6 +9135,7 @@ fn sync_profile_extensions_list(
                         enabled,
                         source: None,
                         chrome_id: None,
+                        ram_impact: "background".into(),
                     });
                 }
             }
@@ -7939,6 +9189,7 @@ fn init_profile_extensions(
                 && let Ok(info) = inspect_extension_dir(&root)
             {
                 let canon = clean_local_path(&root.canonicalize().unwrap_or(root));
+                let _ = ensure_staged_action_hook(&canon);
                 let canon_str = canon.to_string_lossy().to_string();
                 let known = saved.iter().any(|r| r.path == canon_str);
                 if !known {
@@ -8082,6 +9333,7 @@ fn install_webview_extension_on_profile(
                 enabled: current_enabled,
                 source,
                 chrome_id,
+                ram_impact: info.ram_impact.clone(),
             };
             if target_enabled != current_enabled {
                 record.enabled = target_enabled;
@@ -8123,6 +9375,42 @@ fn install_webview_extension_on_profile(
     }
 }
 
+fn extract_zip_into_dir(zip_src: &Path, dest: &Path) -> Result<std::path::PathBuf, String> {
+    if std::fs::create_dir_all(dest).is_err() {
+        return Err("Failed to create extension directory.".into());
+    }
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-STA",
+        "-Command",
+        "Expand-Archive -LiteralPath $env:RC_ZIP_SRC -DestinationPath $env:RC_ZIP_DST -Force",
+    ])
+    .env("RC_ZIP_SRC", zip_src)
+    .env("RC_ZIP_DST", dest);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() => {
+            if let Some(root) = resolve_extension_root(dest) {
+                let clean = clean_local_path(&root);
+                let _ = ensure_staged_action_hook(&clean);
+                Ok(clean)
+            } else {
+                let _ = std::fs::remove_dir_all(dest);
+                Err("Archive does not contain manifest.json.".into())
+            }
+        }
+        _ => {
+            let _ = std::fs::remove_dir_all(dest);
+            Err("Failed to extract extension archive.".into())
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn toggle_webview_extension(
     wv: &WebView,
@@ -8131,12 +9419,29 @@ fn toggle_webview_extension(
     saved: Vec<ExtensionRecord>,
     proxy: EventLoopProxy<Cmd>,
 ) {
+    let mut targets = HashSet::new();
+    targets.insert(ext_id);
+    toggle_webview_extensions_batch(wv, targets, enabled, saved, None, proxy);
+}
+
+#[cfg(target_os = "windows")]
+fn toggle_webview_extensions_batch(
+    wv: &WebView,
+    targets: HashSet<String>,
+    enabled: bool,
+    saved: Vec<ExtensionRecord>,
+    done_status: Option<String>,
+    proxy: EventLoopProxy<Cmd>,
+) {
     use webview2_com::{
         BrowserExtensionEnableCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
         take_pwstr,
     };
     use windows_core::PWSTR;
 
+    if targets.is_empty() {
+        return;
+    }
     let Some(profile7) = profile7_of(wv) else {
         return;
     };
@@ -8151,6 +9456,7 @@ fn toggle_webview_extension(
         unsafe {
             let mut count: u32 = 0;
             list.Count(&mut count)?;
+            let mut matched = Vec::new();
             for i in 0..count {
                 let Ok(ext) = list.GetValueAtIndex(i) else {
                     continue;
@@ -8158,17 +9464,30 @@ fn toggle_webview_extension(
                 let mut id_p = PWSTR::null();
                 let _ = ext.Id(&mut id_p);
                 let id = take_pwstr(id_p);
-                if id == ext_id {
-                    let p_sync = profile_for_sync.clone();
-                    let s_clone = saved.clone();
-                    let px = proxy.clone();
-                    let done = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_| {
-                        sync_profile_extensions_list(p_sync.clone(), s_clone.clone(), px.clone());
-                        Ok(())
-                    }));
-                    let _ = ext.Enable(enabled, &done);
-                    break;
+                if targets.contains(&id) {
+                    matched.push(ext);
                 }
+            }
+            if matched.is_empty() {
+                return Ok(());
+            }
+            let remaining = Arc::new(AtomicUsize::new(matched.len()));
+            for ext in matched {
+                let p_sync = profile_for_sync.clone();
+                let s_clone = saved.clone();
+                let px = proxy.clone();
+                let rem = remaining.clone();
+                let msg = done_status.clone();
+                let done = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_| {
+                    if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        if let Some(m) = msg.clone() {
+                            let _ = px.send_event(Cmd::ExtensionStatus(m));
+                        }
+                        sync_profile_extensions_list(p_sync.clone(), s_clone.clone(), px.clone());
+                    }
+                    Ok(())
+                }));
+                let _ = ext.Enable(enabled, &done);
             }
         }
         Ok(())

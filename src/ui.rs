@@ -698,7 +698,16 @@ pub fn ui_html() -> String {
   attachHoldAndContext(document.getElementById('back'), () => openNavHistoryMenu(document.getElementById('back'), state.backHistory, -1));
   attachHoldAndContext(document.getElementById('forward'), () => openNavHistoryMenu(document.getElementById('forward'), state.forwardHistory, 1));
   attachHoldAndContext(document.getElementById('reload'), () => openReloadMenu(document.getElementById('reload')));
-  document.getElementById('home').onclick = () => send({ c: 'home' });
+  const homeEl = document.getElementById('home');
+  homeEl.onclick = () => send({ c: 'home' });
+  homeEl.onauxclick = (ev) => {
+    if (ev.button === 1) {
+      ev.preventDefault();
+      const hu = state.settings && state.settings.home_url;
+      if (hu) send({ c: 'nav_new_tab', u: hu });
+      else send({ c: 'newtab' });
+    }
+  };
   document.getElementById('newtab').onclick = () => send({ c: 'newtab' });
   document.getElementById('tabs-prev').onclick = () => { strip.scrollBy({ left: -180, behavior: 'smooth' }); };
   document.getElementById('tabs-next').onclick = () => { strip.scrollBy({ left: 180, behavior: 'smooth' }); };
@@ -1235,8 +1244,9 @@ pub fn ui_html() -> String {
         h += '<div class="row">'
           + '<span>\u{1F9E9}</span><span class="grow" title="' + esc(ex.source || ex.name) + '">' + esc(ex.name) + '</span>'
           + (ex.popup_path ? '<button class="btn" data-pop-ext="' + idx + '">Popup</button>' : '')
+          + (!ex.popup_path && ex.path ? '<button class="btn" data-act-ext="' + idx + '">Action</button>' : '')
           + (ex.options_path ? '<button class="btn" data-opt-ext="' + idx + '">Opts</button>' : '')
-          + (!ex.popup_path && !ex.options_path ? '<span style="font-size:11px;color:var(--fg2);" title="Active in background / page scripts">Bg</span>' : '')
+          + (!ex.popup_path && !ex.options_path && !ex.path ? '<span style="font-size:11px;color:var(--fg2);" title="Active in background">Bg</span>' : '')
           + '</div>';
       });
     }
@@ -1248,6 +1258,12 @@ pub fn ui_html() -> String {
       el.onclick = () => {
         const ex = activeExts[+el.getAttribute('data-pop-ext')];
         if (ex && ex.popup_path) { closeAllOverlays(); send({ c: 'ext_open', s: ex.id, u: ex.popup_path, b: true }); }
+      };
+    });
+    extDrop.querySelectorAll('[data-act-ext]').forEach(el => {
+      el.onclick = () => {
+        const ex = activeExts[+el.getAttribute('data-act-ext')];
+        if (ex) { closeAllOverlays(); send({ c: 'ext_action', s: ex.id }); }
       };
     });
     extDrop.querySelectorAll('[data-opt-ext]').forEach(el => {
@@ -1822,6 +1838,13 @@ pub fn ui_html() -> String {
     syncOverlay();
     bmFolderDrop.querySelectorAll('[data-bmf-u]').forEach(el => {
       el.onclick = () => { closeAllOverlays(); send({ c: 'nav', u: el.getAttribute('data-bmf-u') }); };
+      el.onauxclick = (ev) => {
+        if (ev.button === 1) {
+          ev.preventDefault();
+          closeAllOverlays();
+          send({ c: 'nav_new_tab', u: el.getAttribute('data-bmf-u') });
+        }
+      };
     });
     const oa = document.getElementById('bmf-open-all');
     if (oa) oa.onclick = () => {
@@ -2495,6 +2518,10 @@ pub fn ui_html() -> String {
       syncOverlay();
     }
   };
+  window.addEventListener('mousedown', (ev) => {
+    if (ev.button === 3) { ev.preventDefault(); send({ c: 'back' }); }
+    else if (ev.button === 4) { ev.preventDefault(); send({ c: 'forward' }); }
+  });
   window.focusUrl = () => { omni.focus(); omni.select(); };
 </script>
 </body></html>"#
@@ -3000,6 +3027,10 @@ pub fn sidebar_html() -> String {
   }
   document.addEventListener('pointerup', finishDrag);
   document.addEventListener('pointercancel', finishDrag);
+  window.addEventListener('mousedown', (ev) => {
+    if (ev.button === 3) { ev.preventDefault(); send({ c: 'back' }); }
+    else if (ev.button === 4) { ev.preventDefault(); send({ c: 'forward' }); }
+  });
 
   window.renderSidebar = (st) => {
     state = st;

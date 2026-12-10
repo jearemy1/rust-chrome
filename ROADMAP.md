@@ -1,7 +1,6 @@
 # rust-chrome — Chrome Parity Roadmap
 
-> **Mulai dari sini kalau kamu `agy`:** baca `HANDOFF.md` (state terverifikasi, parser pak,
-> detail slice 3–5, dan langkah persis untuk slice 6–9).
+> **Mulai dari sini kalau kamu `agy`:** baca `HANDOFF.md` untuk arsitektur terbaru, command verify 60s, gotchas COM/WebView2, dan ringkasan seluruh slice (**Slice 1–20 ✅ SELESAI**).
 
 Metode: slice per slice. Setiap slice wajib lewat 4 gerbang:
 **REA → IMPLEMENT → VERIFY (build+test+clippy+runtime) → CHECKLIST**.
@@ -263,9 +262,36 @@ di bawah; jangan dikerjakan dua kali.
 
 ---
 
+## PHASE 4 — Extension Onboarding, CRX Installer, Host Bridge & Mouse Shortcuts
+
+| Urutan | Slice | Fokus | Status |
+|---|---|---|---|
+| **1** | **SLICE 18** | **Installer `.crx` / Chrome Web Store URL & Onboarding Ekstensi** (unpack CRX2/CRX3, install lewat URL/ID Web Store, tag dampak RAM) | ✅ SELESAI |
+| **2** | **SLICE 19** | **Chrome Extension Host Bridge (`chrome.*` Auto-Shim, Opsi 1)** (`chrome.tabs`/`cookies`/`windows`/`captureVisibleTab` IPC bridge + trigger `action`) | ✅ SELESAI |
+| **3** | **SLICE 20** | **Mouse Shortcuts (`MB3` Middle-Click & `MB4`/`MB5` Back/Forward Navigation)** (navigasi mouse di konten, UI, sidebar & `rustchrome://`) | ✅ SELESAI |
+
+### SLICE 18 — Installer `.crx` / Chrome Web Store URL & Onboarding Ekstensi ✅
+- [x] **18a.** Parser arsip **`.crx` (CRX2/CRX3)** di `extensions.rs` + picker `.crx / .zip` & auto-unpack di `Cmd::InstallExtension`.
+- [x] **18b.** Installer lewat **URL / 32-char Extension ID Chrome Web Store** di `rustchrome://extensions` (`parse_chrome_store_extension_id`, download `.crx` resmi Google update, verifikasi ZIP/manifest, stage permanen ke `profiles/<name>/extensions/store-<id>` lalu daftar via `AddBrowserExtension`).
+- [x] **18c.** Penanda **dampak RAM** (`All sites` / `Background` / `Light`) + tombol quick toggle *"Pause heavy extensions"* di `rustchrome://extensions`.
+- [x] **18d.** VERIFY lengkap (`cargo build --release` **3495 KB** · `cargo clippy --release --all-targets -- -D warnings` **0 warning** · `cargo test --release` **54/54** · smoke test runtime 60s `ALIVE_60S=True` dengan `ram_impact: "all_sites"`).
+
+### SLICE 19 — Chrome Extension Host Bridge (`chrome.*` Auto-Shim, Opsi 1) ✅
+- [x] **19a.** Host IPC bridge khusus origin `chrome-extension://` di `cmd.rs` & `browser.rs` (`trusted_extension_id`, `Cmd::ExtBridgeRequest` / `ExtBridgeReply`, hanya profil normal & ekstensi aktif).
+- [x] **19b.** Auto-shim `chrome.*` pada halaman `chrome-extension://` & hook service worker (`EXT_BRIDGE_JS`: `chrome.tabs` query/get/getCurrent/create/update/reload/remove/captureVisibleTab, `chrome.windows` getCurrent/getLastFocused/getAll, `chrome.cookies` getAll/get/set/remove via `ICoreWebView2CookieManager` & `CapturePreview`).
+- [x] **19c.** Trigger manual **Run action** (`Cmd::RunExtensionAction`, `ensure_staged_action_hook`, `rc_sw_shim.js`, `rc_action_runner.html`) untuk ekstensi *Background / action-only* tanpa popup di UI dropdown & `rustchrome://extensions`.
+- [x] **19d.** VERIFY lengkap (`cargo build --release` **3646 KB** · `cargo clippy --release --all-targets -- -D warnings` **0 warning** · `cargo test --release` **55/55** · smoke test runtime 60s `ALIVE_60S=True`, `HAS_HOOK=True`).
+
+### SLICE 20 — Mouse Shortcuts (`MB3` Middle-Click & `MB4`/`MB5` Back/Forward) ✅
+- [x] **20a.** Tangkap tombol mouse **Back / Forward (`MB4` / `MB5`, `XButton1`/`XButton2`, `VK_BROWSER_BACK` `0xA6` / `VK_BROWSER_FORWARD` `0xA7`)** di `WindowEvent::MouseInput`, `attach_accelerators`, `ui.rs` (`ui_html` & `sidebar_html`), serta `attach_tab_internal_nav_guard` (`COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD`) agar kembali ke `rustchrome://*` tidak diblokir.
+- [x] **20b.** Lengkapi **MB3 (Middle-click)** di UI (`#home` buka Home di tab baru, `#bm-folder-drop` buka bookmark folder item di tab baru) melengkapi close tab & bookmark bar, plus dokumentasikan di `rustchrome://shortcuts`.
+- [x] **20c.** VERIFY lengkap (`cargo build --release` **3656 KB** · `cargo clippy --release --all-targets -- -D warnings` **0 warning** · `cargo test --release` **55/55** · smoke test runtime 60s `ALIVE_60S=True`).
+
+---
+
 ## OUT OF SCOPE (butuh engine Chromium penuh — jangan buang waktu)
-extensions/web store, chrome://flags, Safe Browsing realtime network, Google sync,
-Chrome profiles import, cast, translate backend (bisa fake UI saja).
+chrome://flags, Safe Browsing realtime network, Google cloud sync akun Google,
+nativeMessaging desktop binary bridge penuh, cast, translate backend.
 
 ## ATURAN ANTI-LEWAT
 1. Slice aktif SATU saja. Selesai semua checkbox → baru slice berikut.

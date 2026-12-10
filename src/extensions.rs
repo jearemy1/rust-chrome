@@ -23,6 +23,8 @@ pub struct ExtensionRecord {
     pub source: Option<String>,
     #[serde(default)]
     pub chrome_id: Option<String>,
+    #[serde(default)]
+    pub ram_impact: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub struct ManifestInfo {
     pub manifest_version: u32,
     pub popup_path: Option<String>,
     pub options_path: Option<String>,
+    pub ram_impact: String,
 }
 
 fn clean_rel_page(raw: Option<&str>) -> Option<String> {
@@ -219,6 +222,7 @@ pub fn inspect_extension_dir(dir: &Path) -> Result<ManifestInfo, String> {
             .and_then(|p| p.as_str())
             .or_else(|| v.get("options_page").and_then(|p| p.as_str())),
     );
+    let ram_impact = classify_ram_impact(&v);
 
     Ok(ManifestInfo {
         name: raw_name,
@@ -227,7 +231,118 @@ pub fn inspect_extension_dir(dir: &Path) -> Result<ManifestInfo, String> {
         manifest_version,
         popup_path,
         options_path,
+        ram_impact,
     })
+}
+
+pub fn classify_ram_impact(v: &serde_json::Value) -> String {
+    let scripts = v.get("content_scripts").and_then(|c| c.as_array());
+    let has_all_sites = scripts.is_some_and(|arr| {
+        arr.iter().any(|entry| {
+            entry
+                .get("matches")
+                .and_then(|m| m.as_array())
+                .is_some_and(|matches| {
+                    matches.iter().any(|pat| {
+                        matches!(
+                            pat.as_str().map(str::trim),
+                            Some("<all_urls>" | "*://*/*" | "http://*/*" | "https://*/*")
+                        )
+                    })
+                })
+        })
+    });
+    if has_all_sites {
+        return "all_sites".into();
+    }
+    let has_bg = v.get("background").is_some_and(|b| !b.is_null());
+    let has_scripts = scripts.is_some_and(|arr| !arr.is_empty());
+    if has_bg || has_scripts {
+        "background".into()
+    } else {
+        "light".into()
+    }
+}
+
+pub fn is_chrome_store_id(raw: &str) -> bool {
+    let s = raw.trim();
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'a'..=b'p' | b'A'..=b'P'))
+}
+
+pub fn parse_chrome_store_extension_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_chrome_store_id(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let path = parsed.path();
+    let allowed_host = (host == "chromewebstore.google.com" && path.starts_with("/detail"))
+        || (host == "chrome.google.com" && path.starts_with("/webstore/detail"));
+    if !allowed_host {
+        return None;
+    }
+    parsed
+        .path_segments()?
+        .rev()
+        .find(|seg| is_chrome_store_id(seg))
+        .map(|seg| seg.to_ascii_lowercase())
+}
+
+pub fn chrome_web_store_crx_url(ext_id: &str) -> Option<String> {
+    let clean = ext_id.trim().to_ascii_lowercase();
+    if !is_chrome_store_id(&clean) {
+        return None;
+    }
+    Some(format!(
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0.6778.204&acceptformat=crx2,crx3&x=id%3D{clean}%26uc"
+    ))
+}
+
+pub fn extract_crx_zip_payload(bytes: &[u8]) -> Result<&[u8], String> {
+    if bytes.len() < 12 || &bytes[..4] != b"Cr24" {
+        return Err("Not a valid CRX2/CRX3 extension package (missing Cr24 header).".into());
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let start = match version {
+        3 => {
+            let hdr_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            12usize
+                .checked_add(hdr_len)
+                .ok_or_else(|| "Corrupt CRX3 header size.".to_string())?
+        }
+        2 => {
+            if bytes.len() < 16 {
+                return Err("Truncated CRX2 header.".into());
+            }
+            let pub_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            let sig_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+            16usize
+                .checked_add(pub_len)
+                .and_then(|n| n.checked_add(sig_len))
+                .ok_or_else(|| "Corrupt CRX2 header size.".to_string())?
+        }
+        other => return Err(format!("Unsupported CRX format version {other}.")),
+    };
+    if start + 4 > bytes.len() {
+        return Err("CRX package payload is truncated.".into());
+    }
+    let payload = &bytes[start..];
+    if !payload.starts_with(b"PK\x03\x04") && !payload.starts_with(b"PK\x05\x06") {
+        return Err("CRX package does not contain a valid ZIP archive.".into());
+    }
+    Ok(payload)
+}
+
+pub fn write_crx_as_zip(crx_path: &Path, zip_out: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(crx_path)
+        .map_err(|e| format!("Failed to read CRX package: {e}"))?;
+    let zip_bytes = extract_crx_zip_payload(&bytes)?;
+    std::fs::write(zip_out, zip_bytes)
+        .map_err(|e| format!("Failed to prepare ZIP payload from CRX: {e}"))
 }
 
 /// Build a safe `chrome-extension://<id>/<page>` URL for an installed extension page.
@@ -524,7 +639,121 @@ pub fn stage_chrome_extension_copy(
         copy_dir_clean(&staging, &target)?;
         let _ = std::fs::remove_dir_all(&staging);
     }
+    let _ = ensure_staged_action_hook(&target);
     Ok(clean_local_path(&target.canonicalize().unwrap_or(target)))
+}
+
+const RC_SW_SHIM_JS: &str = r#"/* __RC_SW_SHIM__ */
+(() => {
+  const g = globalThis;
+  if (g.__rcSwShimLoaded) return;
+  g.__rcSwShimLoaded = true;
+  const listeners = [];
+  try {
+    if (typeof chrome !== 'undefined' && chrome.action && chrome.action.onClicked && typeof chrome.action.onClicked.addListener === 'function') {
+      const orig = chrome.action.onClicked.addListener.bind(chrome.action.onClicked);
+      chrome.action.onClicked.addListener = function (fn) {
+        if (typeof fn === 'function' && !listeners.includes(fn)) listeners.push(fn);
+        return orig(fn);
+      };
+    }
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage && typeof chrome.runtime.onMessage.addListener === 'function') {
+      chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+        if (!msg || msg.__rcAction !== 'click') return;
+        for (const fn of listeners) {
+          try { fn(msg.tab || {}); } catch (_) {}
+        }
+        try { sendResponse({ ok: true, count: listeners.length }); } catch (_) {}
+      });
+    }
+  } catch (_) {}
+})();
+"#;
+
+const RC_ACTION_RUNNER_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><script src="/rc_action_runner.js"></script></head><body></body></html>"#;
+
+const RC_ACTION_RUNNER_JS: &str = r#"(() => {
+  const done = (ok, count, error) => {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        window.ipc.postMessage(JSON.stringify({
+          c: 'ext_bridge',
+          req_id: 0,
+          op: 'action.done',
+          args: { ok: !!ok, count: count || 0, error: error || '' }
+        }));
+      }
+    } catch (_) {}
+  };
+  try {
+    const q = new URLSearchParams(location.search);
+    let tab = {};
+    try { tab = JSON.parse(q.get('tab') || '{}'); } catch (_) {}
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      chrome.runtime.sendMessage({ __rcAction: 'click', tab }, (res) => {
+        const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : '';
+        done(!err, res && res.count ? res.count : 0, err);
+      });
+    } else {
+      done(false, 0, 'chrome.runtime unavailable');
+    }
+  } catch (e) {
+    done(false, 0, String(e));
+  }
+})();
+"#;
+
+/// Install the MV3 `chrome.action.onClicked` service-worker shim and local action runner
+/// inside a *managed copy* of an extension directory (never modifies external folders).
+pub fn ensure_staged_action_hook(dir: &Path) -> Result<bool, String> {
+    let manifest_path = dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(false);
+    }
+    let raw = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed to read manifest.json: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Invalid manifest.json: {e}"))?;
+    let sw_rel = v
+        .get("background")
+        .and_then(|b| b.get("service_worker"))
+        .and_then(|s| s.as_str())
+        .and_then(|s| clean_rel_page(Some(s)));
+    let Some(sw_rel) = sw_rel else {
+        return Ok(false);
+    };
+    let sw_path = dir.join(&sw_rel);
+    let canon_dir = clean_local_path(&dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    let canon_sw = clean_local_path(&sw_path.canonicalize().unwrap_or_else(|_| sw_path.clone()));
+    if !canon_sw.starts_with(&canon_dir) || !canon_sw.is_file() {
+        return Ok(false);
+    }
+
+    std::fs::write(dir.join("rc_sw_shim.js"), RC_SW_SHIM_JS)
+        .map_err(|e| format!("Failed to write rc_sw_shim.js: {e}"))?;
+    std::fs::write(dir.join("rc_action_runner.html"), RC_ACTION_RUNNER_HTML)
+        .map_err(|e| format!("Failed to write rc_action_runner.html: {e}"))?;
+    std::fs::write(dir.join("rc_action_runner.js"), RC_ACTION_RUNNER_JS)
+        .map_err(|e| format!("Failed to write rc_action_runner.js: {e}"))?;
+
+    let sw_content = std::fs::read_to_string(&canon_sw)
+        .map_err(|e| format!("Failed to read service worker: {e}"))?;
+    let sw_clean = sw_content.trim_start_matches('\u{feff}');
+    if !sw_clean.contains("rc_sw_shim.js") && !sw_clean.contains("__RC_SW_SHIM__") {
+        let is_module = v
+            .get("background")
+            .and_then(|b| b.get("type"))
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.eq_ignore_ascii_case("module"));
+        let prefix = if is_module {
+            "import \"/rc_sw_shim.js\";\n"
+        } else {
+            "importScripts(\"/rc_sw_shim.js\");\n"
+        };
+        std::fs::write(&canon_sw, format!("{prefix}{sw_clean}"))
+            .map_err(|e| format!("Failed to patch staged service worker: {e}"))?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -659,6 +888,92 @@ mod tests {
 
         let info = inspect_extension_dir(&dir).expect("should parse side_panel manifest");
         assert_eq!(info.popup_path.as_deref(), Some("panel.html"));
+        assert_eq!(info.ram_impact, "light");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_crx2_crx3_and_store_urls_and_ram_impact() {
+        let mut crx3 = Vec::new();
+        crx3.extend_from_slice(b"Cr24");
+        crx3.extend_from_slice(&3u32.to_le_bytes());
+        crx3.extend_from_slice(&4u32.to_le_bytes());
+        crx3.extend_from_slice(&[1, 2, 3, 4]);
+        crx3.extend_from_slice(b"PK\x03\x04demo");
+        assert_eq!(extract_crx_zip_payload(&crx3).unwrap(), b"PK\x03\x04demo");
+
+        let mut crx2 = Vec::new();
+        crx2.extend_from_slice(b"Cr24");
+        crx2.extend_from_slice(&2u32.to_le_bytes());
+        crx2.extend_from_slice(&2u32.to_le_bytes());
+        crx2.extend_from_slice(&3u32.to_le_bytes());
+        crx2.extend_from_slice(&[9, 9, 8, 8, 8]);
+        crx2.extend_from_slice(b"PK\x03\x04v2");
+        assert_eq!(extract_crx_zip_payload(&crx2).unwrap(), b"PK\x03\x04v2");
+        assert!(extract_crx_zip_payload(b"NOTCRX").is_err());
+
+        let id = "hlkenndednhfkekhgcdicdfddnkalmdm";
+        assert_eq!(parse_chrome_store_extension_id(id).as_deref(), Some(id));
+        assert_eq!(
+            parse_chrome_store_extension_id(&format!(
+                "https://chromewebstore.google.com/detail/cookie-editor/{id}?hl=en"
+            ))
+            .as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            parse_chrome_store_extension_id(&format!(
+                "https://chrome.google.com/webstore/detail/cookie-editor/{id}"
+            ))
+            .as_deref(),
+            Some(id)
+        );
+        assert!(parse_chrome_store_extension_id("https://evil.example/detail/abc").is_none());
+        assert!(
+            chrome_web_store_crx_url(id)
+                .unwrap()
+                .contains(&format!("id%3D{id}"))
+        );
+
+        let all_sites: serde_json::Value =
+            serde_json::from_str(r#"{"content_scripts":[{"matches":["<all_urls>"]}]}"#).unwrap();
+        assert_eq!(classify_ram_impact(&all_sites), "all_sites");
+        let bg: serde_json::Value =
+            serde_json::from_str(r#"{"background":{"service_worker":"bg.js"}}"#).unwrap();
+        assert_eq!(classify_ram_impact(&bg), "background");
+    }
+
+    #[test]
+    fn installs_staged_action_hook_for_classic_and_module_workers() {
+        let root = std::env::temp_dir().join("rust-chrome-sw-hook-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let classic = root.join("classic");
+        std::fs::create_dir_all(classic.join("js")).unwrap();
+        std::fs::write(
+            classic.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Classic","version":"1.0","background":{"service_worker":"js/bg.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(classic.join("js/bg.js"), "console.log('hi');").unwrap();
+        assert!(ensure_staged_action_hook(&classic).unwrap());
+        assert!(ensure_staged_action_hook(&classic).unwrap());
+        let bg_txt = std::fs::read_to_string(classic.join("js/bg.js")).unwrap();
+        assert!(bg_txt.starts_with("importScripts(\"/rc_sw_shim.js\");\n"));
+        assert_eq!(bg_txt.matches("rc_sw_shim.js").count(), 1);
+        assert!(classic.join("rc_action_runner.html").is_file());
+
+        let esm = root.join("esm");
+        std::fs::create_dir_all(&esm).unwrap();
+        std::fs::write(
+            esm.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"ESM","version":"1.0","background":{"service_worker":"sw.js","type":"module"}}"#,
+        )
+        .unwrap();
+        std::fs::write(esm.join("sw.js"), "import './dep.js';").unwrap();
+        assert!(ensure_staged_action_hook(&esm).unwrap());
+        let esm_txt = std::fs::read_to_string(esm.join("sw.js")).unwrap();
+        assert!(esm_txt.starts_with("import \"/rc_sw_shim.js\";\n"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
