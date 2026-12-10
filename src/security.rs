@@ -85,6 +85,19 @@ fn is_regional_brand_domain(host: &str, brand: &str) -> bool {
     matches_cc || matches_co_cc
 }
 
+const PHISH_AFFIXES: &[&str] = &[
+    "fake", "login", "signin", "sign", "verify", "verifikasi", "secure", "security", "auth",
+    "account", "akun", "support", "billing", "update", "official", "service", "help", "recovery",
+    "reset", "confirm", "claim", "promo", "bonus", "store", "shop", "pay", "id", "web", "online",
+    "portal", "alert",
+];
+
+fn is_phish_affix(part: &str) -> bool {
+    part.is_empty()
+        || PHISH_AFFIXES.contains(&part)
+        || part.chars().all(|c| c.is_ascii_digit())
+}
+
 fn is_brand_impersonation(host: &str, brand: &str, real: &str) -> bool {
     let matches_real = host == real || host.ends_with(&format!(".{real}"));
     if matches_real {
@@ -101,15 +114,24 @@ fn is_brand_impersonation(host: &str, brand: &str, real: &str) -> bool {
     {
         return false;
     }
-    if brand.len() >= 5 {
-        return host.contains(brand);
-    }
     let labels: Vec<&str> = host.split('.').collect();
     let check_len = labels.len().saturating_sub(1).max(1);
     labels[..check_len]
         .iter()
         .flat_map(|lbl| lbl.split(['-', '_']))
-        .any(|tok| tok == brand)
+        .any(|tok| {
+            if tok == brand {
+                return true;
+            }
+            if brand.len() >= 5
+                && let Some(pos) = tok.find(brand)
+            {
+                let before = &tok[..pos];
+                let after = &tok[pos + brand.len()..];
+                return is_phish_affix(before) && is_phish_affix(after);
+            }
+            false
+        })
 }
 
 pub fn is_internal_host(host: &str) -> bool {
@@ -222,6 +244,101 @@ pub fn encode_query(s: &str) -> String {
         }
     }
     out
+}
+
+/// Strict percent-encoder for values embedded inside a query string
+/// (space becomes `%20`, never `+`, so every consumer decodes it the same way).
+fn pct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Chrome "Search image with Google": Google Lens reverse image lookup by URL.
+pub fn lens_url(src: &str) -> String {
+    format!("https://lens.google.com/uploadbyurl?url={}", pct(src))
+}
+
+/// Rank an omnibox match the way Chrome's history/bookmark provider does:
+/// `0` = the typed text is a prefix of the URL (after scheme and `www.`),
+/// `1` = the typed text starts a word of the title,
+/// `2` = plain substring match,
+/// `None` = no match at all.
+/// Lower ranks float to the top; ties keep the caller's order (recency).
+pub fn omnibox_rank(query: &str, title: &str, url: &str) -> Option<u8> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let url_l = url.to_ascii_lowercase();
+    let bare = url_l.split_once("://").map(|(_, rest)| rest).unwrap_or(&url_l);
+    let host_only = bare.strip_prefix("www.").unwrap_or(bare);
+    if bare.starts_with(&q) || host_only.starts_with(&q) || url_l.starts_with(&q) {
+        return Some(0);
+    }
+    let title_l = title.to_ascii_lowercase();
+    if title_l
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.starts_with(&q))
+    {
+        return Some(1);
+    }
+    if title_l.contains(&q) || url_l.contains(&q) {
+        return Some(2);
+    }
+    None
+}
+
+/// Map a browser language setting (e.g. `en-US`, `id`, `ja`) to Google Translate code + English UI label.
+pub fn translate_language_info(lang: &str) -> (&'static str, &'static str) {
+    let norm = lang.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "id" | "id-id" => ("id", "Indonesian"),
+        "ja" | "ja-jp" => ("ja", "Japanese"),
+        "ko" | "ko-kr" => ("ko", "Korean"),
+        "zh-cn" | "zh" | "zh-hans" => ("zh-CN", "Chinese"),
+        "es" | "es-es" | "es-419" => ("es", "Spanish"),
+        "fr" | "fr-fr" => ("fr", "French"),
+        "de" | "de-de" => ("de", "German"),
+        "pt-br" | "pt" | "pt-pt" => ("pt", "Portuguese"),
+        _ => ("en", "English"),
+    }
+}
+
+pub fn translate_label(lang: &str) -> String {
+    format!("Translate to {}", translate_language_info(lang).1)
+}
+
+/// Chrome "Translate to <language>": page translation through the public endpoint.
+pub fn translate_url_to(page: &str, target_lang: &str) -> String {
+    let tl = translate_language_info(target_lang).0;
+    format!(
+        "https://translate.google.com/translate?sl=auto&tl={tl}&u={}",
+        pct(page)
+    )
+}
+
+/// Chrome "Search Google for ...": plain web search for arbitrary text.
+pub fn google_search_url(query: &str) -> String {
+    format!("https://www.google.com/search?q={}", pct(query))
+}
+
+/// Trim a context-menu label the way Chrome does before building
+/// `Search Google for "…"`: collapse whitespace and cap the length with an ellipsis.
+pub fn trunc_label(s: &str, max: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max {
+        return collapsed;
+    }
+    let head: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+    format!("{head}\u{2026}")
 }
 
 pub fn normalize_with(search: &str, input: &str) -> String {
@@ -339,6 +456,35 @@ mod tests {
     }
 
     #[test]
+    fn context_menu_urls_percent_encode_values() {
+        let lens = lens_url("https://img.example.com/a b.png?q=x&y=1");
+        assert_eq!(
+            lens,
+            "https://lens.google.com/uploadbyurl?url=https%3A%2F%2Fimg.example.com%2Fa%20b.png%3Fq%3Dx%26y%3D1"
+        );
+        assert!(!lens.contains(' '));
+        assert!(!lens.contains('+'), "space must stay %20, not +");
+        let tr = translate_url_to("https://id.example.com/berita?judul=kopi", "id");
+        assert!(tr.starts_with("https://translate.google.com/translate?sl=auto&tl=id&u="));
+        assert!(tr.ends_with("u=https%3A%2F%2Fid.example.com%2Fberita%3Fjudul%3Dkopi"));
+        let g = google_search_url("rusak & \"banget\"");
+        assert_eq!(g, "https://www.google.com/search?q=rusak%20%26%20%22banget%22");
+        let uni = google_search_url("makan siang");
+        assert_eq!(uni, "https://www.google.com/search?q=makan%20siang");
+    }
+
+    #[test]
+    fn context_menu_label_truncates_like_chrome() {
+        assert_eq!(trunc_label("hello", 30), "hello");
+        assert_eq!(trunc_label("  a   b  ", 30), "a b");
+        let long = "x".repeat(40);
+        let out = trunc_label(&long, 15);
+        assert_eq!(out.chars().count(), 15);
+        assert!(out.ends_with('\u{2026}'));
+        assert_eq!(trunc_label("terlalu panjang sekali", 10), "terlalu p\u{2026}");
+    }
+
+    #[test]
     fn internal_urls_are_neutral_and_safe() {
         assert!(matches!(assess("rustchrome://history"), Sec::Neutral));
         assert!(matches!(assess("https://rustchrome.localhost/newtab"), Sec::Neutral));
@@ -414,6 +560,29 @@ mod tests {
     }
 
     #[test]
+    fn omnibox_ranking_matches_chrome_order() {
+        assert_eq!(omnibox_rank("git", "GitHub", "https://github.com/"), Some(0));
+        assert_eq!(
+            omnibox_rank("hub", "Git Hub Stuff", "https://git-hub.test/"),
+            Some(1),
+            "word start in title outranks a plain substring"
+        );
+        assert_eq!(
+            omnibox_rank("thub", "GitHub", "https://github.com/"),
+            Some(2),
+            "plain substring ranks last"
+        );
+        assert_eq!(omnibox_rank("www.", "", "https://www.example.com/"), Some(0));
+        assert_eq!(omnibox_rank("zoom", "GitHub", "https://github.com/"), None);
+        assert_eq!(omnibox_rank("   ", "GitHub", "https://github.com/"), None);
+        assert_eq!(
+            omnibox_rank("BERITA", "Berita Hari Ini", "https://news.test/"),
+            Some(1),
+            "ranking is case-insensitive"
+        );
+    }
+
+    #[test]
     fn brand_imitation_avoids_substring_false_positives() {
         assert!(threat("https://www.lenovo.com/id/en").is_none());
         assert!(threat("https://www.cambridge.org/").is_none());
@@ -423,11 +592,21 @@ mod tests {
         assert!(threat("https://www.google.co.uk/").is_none());
         assert!(threat("https://www.google.de/").is_none());
         assert!(threat("https://www.amazon.co.jp/").is_none());
+        assert!(threat("https://pineapple.com/recipes").is_none());
+        assert!(threat("https://amazonas.org/rainforest").is_none());
+        assert!(threat("https://snapple.com/").is_none());
 
+        assert!(threat("https://appleid-verify.com/signin").is_some());
+        assert!(threat("https://googlelogin.com/").is_some());
         assert!(threat("https://google-verify-login.co.id/").is_some());
         assert!(threat("https://google.tk/").is_some());
         assert!(threat("https://bri-verifikasi-akun.com/").is_some());
         assert!(threat("https://promo-ovo.com/claim").is_some());
+
+        let tr_ja = translate_url_to("https://example.com/", "ja");
+        assert!(tr_ja.starts_with("https://translate.google.com/translate?sl=auto&tl=ja&u="));
+        assert_eq!(translate_label("en-US"), "Translate to English");
+        assert_eq!(translate_label("id"), "Translate to Indonesian");
     }
 
     #[test]

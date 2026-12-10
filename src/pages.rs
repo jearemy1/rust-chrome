@@ -4,9 +4,12 @@ use std::sync::{Arc, Mutex};
 use url::Url;
 use wry::http::{Request, Response, header};
 
-use crate::extensions::ExtensionRecord;
-use crate::security::{Threat, html_escape};
-use crate::storage::{Bookmark, DownloadEntry, DownloadStatus, HistoryEntry, Settings};
+use crate::extensions::{ChromeProfileInfo, ExtensionRecord};
+use crate::security::{Threat, host_of, html_escape};
+use crate::storage::{
+    Bookmark, DownloadEntry, DownloadStatus, HistoryEntry, NtpShortcut, Settings, TopSite,
+};
+use crate::theme::{THEME_PRESETS, ThemePalette, compute_palette};
 
 pub const SCHEME: &str = "rustchrome";
 pub const INTERNAL_HOST: &str = "rustchrome.localhost";
@@ -23,6 +26,25 @@ pub struct ErrorEntry {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TaskTabEntry {
+    pub id: u64,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+    pub pinned: bool,
+    pub audible: bool,
+    pub loading: bool,
+    pub sleeping: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct ReaderArticle {
+    pub title: String,
+    pub url: String,
+    pub blocks: Vec<String>,
+}
+
 #[derive(Default)]
 pub struct InternalState {
     pub incognito: bool,
@@ -33,6 +55,11 @@ pub struct InternalState {
     pub env_hw_accel: bool,
     pub extensions: Vec<ExtensionRecord>,
     pub extensions_status: String,
+    pub chrome_profiles: Vec<ChromeProfileInfo>,
+    pub chrome_sync_status: String,
+    pub tasks: Vec<TaskTabEntry>,
+    pub process_mem: Vec<(String, u32, u64)>,
+    pub reader_article: Option<ReaderArticle>,
     pub warnings: HashMap<String, WarningEntry>,
     pub errors: HashMap<String, ErrorEntry>,
 }
@@ -99,51 +126,100 @@ pub fn handle_protocol_request(
     let (route, query) = parse_route_and_query(&uri);
     let html = {
         let guard = state.lock().ok();
+        let pal = guard
+            .as_ref()
+            .map(|s| compute_palette(&s.settings.theme, &s.settings.theme_color, s.incognito))
+            .unwrap_or_else(|| compute_palette("light", "default", false));
+
         match route.as_str() {
-            "newtab" | "" => start_html(guard.as_ref().is_some_and(|s| s.incognito)),
+            "newtab" | "" => {
+                let (inco, st, profs, sites) = guard
+                    .as_ref()
+                    .map(|s| {
+                        (
+                            s.incognito,
+                            s.settings.clone(),
+                            s.chrome_profiles.clone(),
+                            crate::storage::top_sites_filtered(
+                                &s.history,
+                                &s.settings.dismissed_top_sites,
+                                8,
+                            ),
+                        )
+                    })
+                    .unwrap_or_else(|| (false, Settings::default(), Vec::new(), Vec::new()));
+                start_html(inco, &st, &profs, &sites, &pal)
+            }
+            "reader" => {
+                let art = guard.and_then(|s| s.reader_article.clone());
+                reader_html(art.as_ref(), &pal)
+            }
             "history" => {
                 let entries = guard.map(|s| s.history.clone()).unwrap_or_default();
-                history_html(&entries)
+                history_html(&entries, &pal)
             }
             "downloads" => {
                 let entries = guard.map(|s| s.downloads.clone()).unwrap_or_default();
-                downloads_html(&entries)
+                downloads_html(&entries, &pal)
             }
             "bookmarks" => {
-                let entries = guard.map(|s| s.bookmarks.clone()).unwrap_or_default();
-                bookmarks_html(&entries)
+                let (entries, folders) = guard
+                    .map(|s| (s.bookmarks.clone(), s.settings.bookmark_folders.clone()))
+                    .unwrap_or_default();
+                bookmarks_html(&entries, &folders, &pal)
             }
             "settings" => {
-                let (st, inco, env_hw) = guard
-                    .map(|s| (s.settings.clone(), s.incognito, s.env_hw_accel))
-                    .unwrap_or_else(|| (Settings::default(), false, true));
-                settings_html(&st, inco, env_hw)
+                let (st, inco, env_hw, profs, sync_st) = guard
+                    .map(|s| {
+                        (
+                            s.settings.clone(),
+                            s.incognito,
+                            s.env_hw_accel,
+                            s.chrome_profiles.clone(),
+                            s.chrome_sync_status.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| (Settings::default(), false, true, Vec::new(), String::new()));
+                settings_html(&st, inco, env_hw, &profs, &sync_st, &pal)
             }
             "extensions" => {
-                let (exts, inco, status) = guard
-                    .map(|s| (s.extensions.clone(), s.incognito, s.extensions_status.clone()))
+                let (exts, profs, inco, status) = guard
+                    .map(|s| {
+                        (
+                            s.extensions.clone(),
+                            s.chrome_profiles.clone(),
+                            s.incognito,
+                            s.extensions_status.clone(),
+                        )
+                    })
                     .unwrap_or_default();
-                extensions_html(&exts, inco, &status)
+                extensions_html(&exts, &profs, inco, &status, &pal)
             }
-            "help" => HELP_HTML.to_string(),
-            "shortcuts" => SHORTCUTS_HTML.to_string(),
+            "tasks" => {
+                let (tasks, exts, procs) = guard
+                    .map(|s| (s.tasks.clone(), s.extensions.clone(), s.process_mem.clone()))
+                    .unwrap_or_default();
+                tasks_html(&tasks, &exts, &procs, &pal)
+            }
+            "help" => help_html(&pal),
+            "shortcuts" => shortcuts_html(&pal),
             "warning" => {
                 let token = query_param(&query, "token").unwrap_or_default();
                 if let Some(entry) = guard.and_then(|s| s.warnings.get(&token).cloned()) {
-                    warning_html(&entry.url, &entry.threat, &token)
+                    warning_html(&entry.url, &entry.threat, &token, &pal)
                 } else {
-                    not_found_html("Warning expired or invalid.")
+                    not_found_html("Warning expired or invalid.", &pal)
                 }
             }
             "error" => {
                 let token = query_param(&query, "token").unwrap_or_default();
                 if let Some(entry) = guard.and_then(|s| s.errors.get(&token).cloned()) {
-                    error_html(&entry.url, &entry.reason)
+                    error_html(&entry.url, &entry.reason, &pal)
                 } else {
-                    not_found_html("Error details unavailable.")
+                    not_found_html("Error details unavailable.", &pal)
                 }
             }
-            other => not_found_html(&format!("Unknown internal page: {other}")),
+            other => not_found_html(&format!("Unknown internal page: {other}"), &pal),
         }
     };
 
@@ -180,14 +256,57 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-fn not_found_html(msg: &str) -> String {
+fn render_color_swatches(cur_color: &str, seed_hex: &str) -> String {
+    let mut out = String::from("<div class=\"swatches\">");
+    for (id, label, hex) in THEME_PRESETS {
+        let active = if cur_color.eq_ignore_ascii_case(id) {
+            " on"
+        } else {
+            ""
+        };
+        let bg = if *id == "default" {
+            "linear-gradient(135deg,#dee1e6 50%,#1a73e8 50%)".to_string()
+        } else {
+            (*hex).to_string()
+        };
+        out.push_str(&format!(
+            "<button class=\"swatch{active}\" data-tc=\"{id}\" title=\"{label}\" style=\"background:{bg};\"></button>"
+        ));
+    }
+    let custom_active = if cur_color.starts_with('#') { " on" } else { "" };
+    let seed_esc = html_escape(seed_hex);
+    out.push_str(&format!(
+        "<label class=\"swatch-custom{custom_active}\" title=\"Custom Chrome color\"><input type=\"color\" id=\"tc-custom\" value=\"{seed_esc}\"></label></div>"
+    ));
+    out
+}
+
+fn swatch_css() -> &'static str {
+    r#".swatches { display:flex; flex-wrap:wrap; align-items:center; gap:9px; }
+  .swatch {
+    width:28px; height:28px; border-radius:50%; border:2px solid transparent; cursor:pointer;
+    padding:0; box-shadow:inset 0 0 0 1px rgba(128,128,128,.28); transition:transform .12s ease;
+  }
+  .swatch:hover { transform:scale(1.1); }
+  .swatch.on { border-color:var(--fg); box-shadow:0 0 0 2px var(--card), 0 0 0 4px var(--accent); }
+  .swatch-custom {
+    display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px;
+    border-radius:50%; border:1px solid var(--bord); overflow:hidden; cursor:pointer;
+  }
+  .swatch-custom.on { box-shadow:0 0 0 2px var(--card), 0 0 0 4px var(--accent); }
+  .swatch-custom input { width:38px; height:38px; border:0; padding:0; margin:-4px; background:none; cursor:pointer; }"#
+}
+
+fn not_found_html(msg: &str, pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
     let escaped = html_escape(msg);
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>rust-chrome</title><style>
+  {vars}
   body {{ margin:0; height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center;
-         font:14px system-ui,sans-serif; color:#202124; background:#fff; gap:12px; }}
-  button {{ border:0; border-radius:18px; padding:8px 18px; background:#1a73e8; color:#fff; cursor:pointer; font:600 13px system-ui,sans-serif; }}
+         font:14px system-ui,sans-serif; color:var(--fg); background:var(--bg); gap:12px; }}
+  button {{ border:0; border-radius:18px; padding:8px 18px; background:var(--accent); color:var(--accent-fg); cursor:pointer; font:600 13px system-ui,sans-serif; }}
 </style></head>
 <body>
   <div>{escaped}</div>
@@ -206,7 +325,8 @@ fn json_for_script(s: &str, fallback: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-pub fn warning_html(url: &str, t: &Threat, token: &str) -> String {
+pub fn warning_html(url: &str, t: &Threat, token: &str, pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
     let shown = html_escape(&url.chars().take(300).collect::<String>());
     let host = html_escape(
         &crate::security::host_of(url)
@@ -236,24 +356,25 @@ pub fn warning_html(url: &str, t: &Threat, token: &str) -> String {
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>Security warning</title><style>
+  {vars}
   html,body {{ margin:0; height:100%; }}
   body {{
     display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px;
-    background:#fff; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;
+    background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;
     padding:32px; text-align:center;
   }}
-  .icon {{ font-size:52px; color:#d93025; }}
+  .icon {{ font-size:52px; color:var(--danger); }}
   h1 {{ margin:0; font-size:24px; font-weight:600; }}
-  .reason {{ color:#3c4043; max-width:580px; line-height:1.55; }}
-  .url {{ font-family:ui-monospace,Consolas,monospace; font-size:12.5px; color:#c5221f;
-          background:#fce8e6; border-radius:8px; padding:8px 12px; max-width:640px; word-break:break-all; }}
-  .suggest {{ color:#5f6368; }}
-  .suggest a {{ color:#1a73e8; }}
+  .reason {{ color:var(--fg2); max-width:580px; line-height:1.55; }}
+  .url {{ font-family:ui-monospace,Consolas,monospace; font-size:12.5px; color:var(--danger);
+          background:var(--danger-soft); border-radius:8px; padding:8px 12px; max-width:640px; word-break:break-all; }}
+  .suggest {{ color:var(--fg2); }}
+  .suggest a {{ color:var(--accent); }}
   .row {{ display:flex; gap:10px; margin-top:10px; }}
   button {{ border:0; border-radius:18px; padding:9px 22px; font:600 13px system-ui,sans-serif; cursor:pointer; }}
-  #back {{ background:#1a73e8; color:#fff; }}
-  #go {{ background:transparent; color:#5f6368; text-decoration:underline; }}
-  .adv {{ color:#80868b; font-size:11.5px; margin-top:6px; }}
+  #back {{ background:var(--accent); color:var(--accent-fg); }}
+  #go {{ background:transparent; color:var(--fg2); text-decoration:underline; }}
+  .adv {{ color:var(--fg2); font-size:11.5px; margin-top:6px; opacity:.85; }}
 </style></head>
 <body>
   <div class="icon">&#9888;</div>
@@ -277,82 +398,348 @@ pub fn warning_html(url: &str, t: &Threat, token: &str) -> String {
     )
 }
 
-pub fn history_html(entries: &[HistoryEntry]) -> String {
-    let mut rows = String::new();
-    for e in entries.iter().rev().take(200) {
-        let title = html_escape(if e.title.is_empty() { &e.url } else { &e.title });
+pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
+    let now = crate::storage::unix_now_secs();
+    let mut bucket_names: Vec<String> = Vec::new();
+    let mut bucket_rows: Vec<String> = Vec::new();
+    for (idx, e) in entries.iter().enumerate().rev() {
+        let day = crate::storage::history_day_bucket(e.visited_at, now);
+        let title_raw = if e.title.trim().is_empty() {
+            &e.url
+        } else {
+            &e.title
+        };
+        let title = html_escape(title_raw);
         let url = html_escape(&e.url);
-        rows.push_str(&format!(
-            "<div class=\"row\" data-u=\"{url}\"><span class=\"dot\">&#128279;</span><span class=\"grow\"><div class=\"t\">{title}</div><div class=\"u\">{url}</div></span></div>"
+        let day_esc = html_escape(&day);
+        let time_str = if e.visited_at > 0 {
+            let secs_in_day = e.visited_at % 86_400;
+            format!("{:02}:{:02}", secs_in_day / 3600, (secs_in_day % 3600) / 60)
+        } else {
+            "&middot;".to_string()
+        };
+        let pos = match bucket_names.iter().position(|d| d == &day) {
+            Some(p) => p,
+            None => {
+                bucket_names.push(day.clone());
+                bucket_rows.push(String::new());
+                bucket_names.len() - 1
+            }
+        };
+        bucket_rows[pos].push_str(&format!(
+            "<div class=\"row\" data-idx=\"{idx}\" data-ts=\"{ts}\" data-day=\"{day_esc}\" data-u=\"{url}\" data-q=\"{title} {url}\">\
+             <span class=\"tm\" data-ts=\"{ts}\">{time_str}</span>\
+             <span class=\"grow\"><div class=\"t\">{title}</div><div class=\"u\">{url}</div></span>\
+             <button class=\"btn act-del\" data-hdel=\"{idx}\" title=\"Delete\">Delete</button>\
+             </div>",
+            ts = e.visited_at
         ));
     }
-    let empty = if entries.is_empty() {
-        "<div class=\"empty\">No history yet</div>"
-    } else {
-        ""
-    };
+    let mut sections = String::new();
+    for (day, rows) in bucket_names.iter().zip(bucket_rows.iter()) {
+        let day_esc = html_escape(day);
+        sections.push_str(&format!(
+            "<section class=\"day-grp\" data-day=\"{day_esc}\">\
+             <div class=\"day-head\"><h2>{day_esc}</h2>\
+             <div class=\"day-acts\">\
+               <button class=\"btn\" data-day-del=\"{day_esc}\" title=\"More actions\">Delete</button>\
+             </div></div>\
+             <div class=\"day-list\">{rows}</div></section>"
+        ));
+    }
+    let empty_cls = if entries.is_empty() { "" } else { " hidden" };
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>History</title><style>
-  html,body {{ margin:0; height:100%; }}
-  body {{ background:#fff; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ padding:22px 28px 12px; border-bottom:1px solid #dadce0; }}
-  h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
-  .sub {{ color:#5f6368; font-size:12px; }}
-  .row {{ display:flex; gap:12px; align-items:center; padding:10px 28px; cursor:pointer; border-bottom:1px solid #f1f3f4; }}
-  .row:hover {{ background:#f8f9fa; }}
-  .dot {{ color:#5f6368; }}
+  {vars}
+  html,body {{ margin:0; min-height:100%; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:20px 28px 14px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  h1 {{ margin:0 0 3px; font-size:20px; font-weight:500; }}
+  .sub {{ color:var(--fg2); font-size:12px; }}
+  .tools {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px; font:13px system-ui,sans-serif; outline:none; }}
+  .search:focus {{ border-color:var(--accent); }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:6px 13px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn:hover:not(:disabled) {{ background:var(--hover); }}
+  .btn:disabled {{ opacity:.4; cursor:default; }}
+  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  select.btn {{ background:var(--card); color:var(--fg); }}
+  .wrap {{ max-width:860px; margin:0 auto; padding:18px 24px 40px; display:flex; flex-direction:column; gap:14px; }}
+  .day-grp {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; overflow:hidden; }}
+  .day-head {{ display:flex; align-items:center; justify-content:space-between; padding:12px 18px; border-bottom:1px solid var(--bord); background:var(--omni); }}
+  .day-head h2 {{ margin:0; font-size:14px; font-weight:600; color:var(--fg); }}
+  .row {{ display:flex; gap:12px; align-items:center; padding:10px 18px; cursor:pointer; border-bottom:1px solid var(--bord); }}
+  .row:last-child {{ border-bottom:0; }}
+  .row:hover {{ background:var(--hover); }}
+  .tm {{ color:var(--fg2); font-size:12px; font-variant-numeric:tabular-nums; width:44px; flex:0 0 auto; }}
   .grow {{ flex:1 1 auto; overflow:hidden; }}
-  .t {{ white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }}
-  .u {{ color:#5f6368; font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }}
-  .empty {{ padding:40px; color:#5f6368; text-align:center; }}
+  .t {{ white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; }}
+  .u {{ color:var(--fg2); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }}
+  .act-del {{ padding:4px 10px; opacity:.85; flex:0 0 auto; }}
+  .act-del:hover {{ border-color:var(--danger); color:var(--danger); }}
+  .pager {{ display:flex; align-items:center; justify-content:space-between; padding:4px 0; }}
+  .empty {{ padding:42px; color:var(--fg2); text-align:center; }}
+  .hidden {{ display:none !important; }}
 </style></head>
 <body>
-  <header><h1>History</h1><div class="sub">{n} entries &middot; Ctrl+H</div></header>
-  {empty}{rows}
+  <header>
+    <div><h1>History</h1><div class="sub">{n} entries &middot; Ctrl+H</div></div>
+    <div class="tools">
+      <input class="search" id="h-search" placeholder="Search history">
+      <select class="btn" id="h-sort">
+        <option value="newest">Newest first</option>
+        <option value="oldest">Oldest first</option>
+      </select>
+      <button class="btn danger" id="h-clear">Delete browsing data</button>
+    </div>
+  </header>
+  <div class="wrap" id="h-wrap">
+    <div class="empty{empty_cls}" id="h-empty">Empty</div>
+    <div id="h-sections">{sections}</div>
+    <div class="pager" id="h-pager">
+      <button class="btn" id="h-prev">Previous</button>
+      <span class="sub" id="h-page-info"></span>
+      <button class="btn" id="h-next">Next</button>
+    </div>
+  </div>
 <script>
-  document.querySelectorAll('.row[data-u]').forEach(r => {{
-    r.onclick = () => window.ipc.postMessage(JSON.stringify({{ c: 'nav', u: r.getAttribute('data-u') }}));
+  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
+  const PAGE_SIZE = 50;
+  let page = 0;
+  const searchEl = document.getElementById('h-search');
+  const sortEl = document.getElementById('h-sort');
+  const secHost = document.getElementById('h-sections');
+  const emptyEl = document.getElementById('h-empty');
+  const prevBtn = document.getElementById('h-prev');
+  const nextBtn = document.getElementById('h-next');
+  const pageInfo = document.getElementById('h-page-info');
+  const tzOffsetSecs = -new Date().getTimezoneOffset() * 60;
+  function localDayBucket(ts) {{
+    if (!ts) return 'Earlier';
+    const nowDay = Math.floor((Date.now() / 1000 + tzOffsetSecs) / 86400);
+    const entDay = Math.floor((ts + tzOffsetSecs) / 86400);
+    const diff = Math.max(0, nowDay - entDay);
+    if (diff === 0) return 'Today';
+    if (diff === 1) return 'Yesterday';
+    if (diff <= 30) return diff + ' days ago';
+    return 'Earlier';
+  }}
+  (function normalizeLocalHistory() {{
+    const rows = Array.from(secHost.querySelectorAll('.row[data-u]'));
+    if (!rows.length) return;
+    const buckets = new Map();
+    rows.forEach(r => {{
+      const ts = +(r.getAttribute('data-ts') || 0);
+      if (ts > 0) {{
+        const d = new Date(ts * 1000);
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        const tm = r.querySelector('.tm');
+        if (tm) tm.textContent = hh + ':' + mm;
+      }}
+      const bucket = localDayBucket(ts);
+      r.setAttribute('data-day', bucket);
+      if (!buckets.has(bucket)) buckets.set(bucket, []);
+      buckets.get(bucket).push(r);
+    }});
+    secHost.innerHTML = '';
+    buckets.forEach((bRows, day) => {{
+      const sec = document.createElement('section');
+      sec.className = 'day-grp';
+      sec.setAttribute('data-day', day);
+      const head = document.createElement('div');
+      head.className = 'day-head';
+      const h2 = document.createElement('h2');
+      h2.textContent = day;
+      const acts = document.createElement('div');
+      acts.className = 'day-acts';
+      const del = document.createElement('button');
+      del.className = 'btn';
+      del.setAttribute('data-day-del', day);
+      del.title = 'More actions';
+      del.textContent = 'Delete';
+      del.onclick = (e) => {{
+        e.stopPropagation();
+        post({{ c: 'history_delete_day', s: day, tz: tzOffsetSecs }});
+      }};
+      acts.appendChild(del);
+      head.appendChild(h2);
+      head.appendChild(acts);
+      const list = document.createElement('div');
+      list.className = 'day-list';
+      bRows.forEach(r => list.appendChild(r));
+      sec.appendChild(head);
+      sec.appendChild(list);
+      secHost.appendChild(sec);
+    }});
+  }})();
+  function applyHistoryView() {{
+    const q = (searchEl.value || '').trim().toLowerCase();
+    const allRows = Array.from(secHost.querySelectorAll('.row[data-u]'));
+    const matched = allRows.filter(r => !q || (r.getAttribute('data-q') || '').toLowerCase().includes(q));
+    const pages = Math.max(1, Math.ceil(matched.length / PAGE_SIZE));
+    if (page >= pages) page = pages - 1;
+    if (page < 0) page = 0;
+    const start = page * PAGE_SIZE;
+    const end = start + PAGE_SIZE;
+    const visibleSet = new Set(matched.slice(start, end));
+    allRows.forEach(r => r.classList.toggle('hidden', !visibleSet.has(r)));
+    secHost.querySelectorAll('.day-grp').forEach(sec => {{
+      const any = Array.from(sec.querySelectorAll('.row[data-u]')).some(r => !r.classList.contains('hidden'));
+      sec.classList.toggle('hidden', !any);
+    }});
+    emptyEl.classList.toggle('hidden', matched.length > 0);
+    prevBtn.disabled = page <= 0;
+    nextBtn.disabled = page + 1 >= pages;
+    pageInfo.textContent = matched.length ? ('Page ' + (page + 1) + ' of ' + pages) : '';
+    document.getElementById('h-pager').classList.toggle('hidden', matched.length <= PAGE_SIZE);
+  }}
+  function reverseDomOrder() {{
+    const grps = Array.from(secHost.querySelectorAll('.day-grp')).reverse();
+    grps.forEach(g => {{
+      const list = g.querySelector('.day-list');
+      Array.from(list.querySelectorAll('.row')).reverse().forEach(r => list.appendChild(r));
+      secHost.appendChild(g);
+    }});
+  }}
+  sortEl.onchange = () => {{ reverseDomOrder(); page = 0; applyHistoryView(); }};
+  searchEl.oninput = () => {{ page = 0; applyHistoryView(); }};
+  prevBtn.onclick = () => {{ if (page > 0) {{ page--; applyHistoryView(); window.scrollTo(0, 0); }} }};
+  nextBtn.onclick = () => {{ page++; applyHistoryView(); window.scrollTo(0, 0); }};
+  document.getElementById('h-clear').onclick = () => post({{ c: 'cleardata' }});
+  secHost.querySelectorAll('.row[data-u]').forEach(r => {{
+    r.onclick = (e) => {{
+      if (e.target.hasAttribute('data-hdel')) return;
+      post({{ c: 'nav', u: r.getAttribute('data-u') }});
+    }};
   }});
+  secHost.querySelectorAll('[data-hdel]').forEach(b => {{
+    b.onclick = (e) => {{
+      e.stopPropagation();
+      const row = b.closest('.row[data-u]');
+      post({{
+        c: 'history_delete',
+        i: +b.getAttribute('data-hdel'),
+        ts: +(row?.getAttribute('data-ts') || 0),
+        u: row?.getAttribute('data-u') || ''
+      }});
+    }};
+  }});
+  secHost.querySelectorAll('[data-day-del]').forEach(b => {{
+    b.onclick = (e) => {{ e.stopPropagation(); post({{ c: 'history_delete_day', s: b.getAttribute('data-day-del'), tz: tzOffsetSecs }}); }};
+  }});
+  applyHistoryView();
 </script>
 </body></html>"#,
         n = entries.len(),
     )
 }
 
-pub fn downloads_html(entries: &[DownloadEntry]) -> String {
+fn fmt_bytes_rust(n: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut idx = 0usize;
+    while v >= 1024.0 && idx + 1 < UNITS.len() {
+        v /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[idx])
+    }
+}
+
+pub fn downloads_html(entries: &[DownloadEntry], pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
     let mut rows = String::new();
     for d in entries.iter().rev() {
         let name = html_escape(if d.filename.is_empty() { "download" } else { &d.filename });
         let url = html_escape(&d.url);
         let path = html_escape(&d.path);
         let (badge_cls, status_text) = match d.status {
-            DownloadStatus::InProgress => ("prog", "Downloading..."),
-            DownloadStatus::Completed => ("ok", "Completed"),
-            DownloadStatus::Failed => ("err", "Failed / Cancelled"),
+            DownloadStatus::InProgress if d.paused => ("", "Paused".to_string()),
+            DownloadStatus::InProgress if d.total_bytes > 0 => {
+                let pct = (d.bytes_received.saturating_mul(100) / d.total_bytes).min(100);
+                ("prog", format!("Downloading {pct}%"))
+            }
+            DownloadStatus::InProgress => ("prog", "Downloading\u{2026}".to_string()),
+            DownloadStatus::Completed => ("ok", "Completed".to_string()),
+            DownloadStatus::Failed => ("err", "Failed / Cancelled".to_string()),
         };
         let warn = if d.dangerous {
             "<span class=\"warn\">&#9888; Executable / potentially dangerous</span>"
         } else {
             ""
         };
-        let actions = if d.status == DownloadStatus::Completed {
-            if d.dangerous {
-                format!(
-                    "<button class=\"btn\" data-rev=\"{}\">Show in folder</button>",
-                    d.id
-                )
+        let size_line = if d.total_bytes > 0 {
+            let speed = if d.status == DownloadStatus::InProgress && !d.paused && d.speed_bps > 0 {
+                format!(" &middot; {}/s", fmt_bytes_rust(d.speed_bps))
             } else {
-                format!(
-                    "<button class=\"btn pri\" data-open=\"{}\">Open</button><button class=\"btn\" data-rev=\"{}\">Show in folder</button>",
-                    d.id, d.id
-                )
-            }
+                String::new()
+            };
+            format!(
+                "<div class=\"meta\">{} / {}{speed}</div>",
+                fmt_bytes_rust(d.bytes_received),
+                fmt_bytes_rust(d.total_bytes)
+            )
+        } else if d.bytes_received > 0 {
+            format!("<div class=\"meta\">{}</div>", fmt_bytes_rust(d.bytes_received))
         } else {
             String::new()
         };
+        let prog_bar = if d.status == DownloadStatus::InProgress {
+            let pct = d
+                .bytes_received
+                .saturating_mul(100)
+                .checked_div(d.total_bytes)
+                .map_or(35, |p| p.min(100));
+            let op = if d.paused { "opacity:.45;" } else { "" };
+            format!("<div class=\"prog\"><div class=\"bar\" style=\"width:{pct}%;{op}\"></div></div>")
+        } else {
+            String::new()
+        };
+        let actions = match d.status {
+            DownloadStatus::InProgress => {
+                let pr = if d.paused {
+                    format!("<button class=\"btn pri\" data-res=\"{}\">Resume</button>", d.id)
+                } else {
+                    format!("<button class=\"btn\" data-pause=\"{}\">Pause</button>", d.id)
+                };
+                format!("{pr}<button class=\"btn danger\" data-can=\"{}\">Cancel</button>", d.id)
+            }
+            DownloadStatus::Completed => {
+                if d.dangerous {
+                    let safety_btns = if d.danger_kept {
+                        String::new()
+                    } else {
+                        format!(
+                            "<button class=\"btn\" data-keep=\"{}\">Keep</button><button class=\"btn danger\" data-discard=\"{}\">Discard</button>",
+                            d.id, d.id
+                        )
+                    };
+                    format!(
+                        "{safety_btns}<button class=\"btn\" data-rev=\"{}\">Show in folder</button><button class=\"btn\" data-rem=\"{}\">Remove</button>",
+                        d.id, d.id
+                    )
+                } else {
+                    format!(
+                        "<button class=\"btn pri\" data-open=\"{}\">Open</button><button class=\"btn\" data-rev=\"{}\">Show in folder</button><button class=\"btn\" data-rem=\"{}\">Remove</button>",
+                        d.id, d.id, d.id
+                    )
+                }
+            }
+            DownloadStatus::Failed => {
+                format!(
+                    "<button class=\"btn pri\" data-retry=\"{}\">Retry</button><button class=\"btn\" data-rem=\"{}\">Remove</button>",
+                    d.id, d.id
+                )
+            }
+        };
         rows.push_str(&format!(
-            "<div class=\"card\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge {badge_cls}\">{status_text}</span>{warn}</div><div class=\"meta\">{url}</div><div class=\"meta\">{path}</div><div class=\"acts\">{actions}</div></div>"
+            "<div class=\"card\" data-name=\"{name}\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge {badge_cls}\">{status_text}</span>{warn}</div>{size_line}{prog_bar}<div class=\"meta\">{url}</div><div class=\"meta\">{path}</div><div class=\"acts\">{actions}</div></div>"
         ));
     }
     let empty = if entries.is_empty() {
@@ -360,160 +747,720 @@ pub fn downloads_html(entries: &[DownloadEntry]) -> String {
     } else {
         ""
     };
+    let initial_json = serde_json::to_string(entries)
+        .unwrap_or_else(|_| "[]".into())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>Downloads</title><style>
-  html,body {{ margin:0; height:100%; }}
-  body {{ background:#fff; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ display:flex; align-items:center; justify-content:space-between; padding:22px 28px 12px; border-bottom:1px solid #dadce0; }}
+  {vars}
+  html,body {{ margin:0; min-height:100%; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; padding:20px 28px 14px; border-bottom:1px solid var(--bord); }}
   h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
-  .sub {{ color:#5f6368; font-size:12px; }}
-  .wrap {{ padding:16px 28px; display:flex; flex-direction:column; gap:10px; max-width:840px; }}
-  .card {{ border:1px solid #dadce0; border-radius:10px; padding:12px 16px; display:flex; flex-direction:column; gap:5px; }}
+  .sub {{ color:var(--fg2); font-size:12px; }}
+  .tools {{ display:flex; align-items:center; gap:8px; }}
+  .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px; font:13px system-ui,sans-serif; outline:none; }}
+  .search:focus {{ border-color:var(--accent); }}
+  .wrap {{ padding:16px 28px 40px; display:flex; flex-direction:column; gap:10px; max-width:860px; }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:6px; }}
   .top {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
   .name {{ font-weight:600; font-size:14px; word-break:break-all; }}
-  .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:#f1f3f4; color:#5f6368; }}
-  .badge.prog {{ background:#e8f0fe; color:#1967d2; }}
-  .badge.ok {{ background:#e6f4ea; color:#137333; }}
-  .badge.err {{ background:#fce8e6; color:#c5221f; }}
-  .warn {{ font-size:11px; padding:2px 8px; border-radius:10px; background:#fef7e0; color:#b06000; font-weight:600; }}
-  .meta {{ color:#5f6368; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  .acts {{ display:flex; gap:8px; margin-top:4px; }}
-  .btn {{ border:1px solid #dadce0; background:#fff; color:#202124; border-radius:16px; padding:5px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
-  .btn:hover {{ background:#f1f3f4; }}
-  .btn.pri {{ background:#1a73e8; border-color:#1a73e8; color:#fff; }}
-  .btn.pri:hover {{ background:#1765cc; }}
-  .empty {{ padding:40px; color:#5f6368; text-align:center; }}
+  .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--omni); color:var(--fg2); }}
+  .badge.prog {{ background:var(--accent-soft); color:var(--accent); }}
+  .badge.ok {{ background:var(--ok-bg); color:var(--ok-fg); }}
+  .badge.err {{ background:var(--danger-soft); color:var(--danger); }}
+  .warn {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--warn-bg); color:var(--warn-fg); font-weight:600; }}
+  .meta {{ color:var(--fg2); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .prog {{ width:100%; height:6px; background:var(--omni); border-radius:3px; overflow:hidden; }}
+  .bar {{ height:100%; background:var(--accent); transition:width .18s linear; }}
+  .acts {{ display:flex; gap:8px; margin-top:4px; flex-wrap:wrap; }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:5px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn:hover {{ background:var(--hover); }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
+  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  .empty {{ padding:40px; color:var(--fg2); text-align:center; background:var(--card); border:1px dashed var(--bord); border-radius:12px; }}
 </style></head>
 <body>
   <header>
-    <div><h1>Downloads</h1><div class="sub">{n} items &middot; Ctrl+J</div></div>
-    <button class="btn" id="clear">Clear list</button>
+    <div><h1>Downloads</h1><div class="sub" id="dl-sub">{n} items &middot; Ctrl+J</div></div>
+    <div class="tools">
+      <input class="search" id="dl-search" placeholder="Search download history">
+      <button class="btn" id="clear">Clear all</button>
+    </div>
   </header>
-  <div class="wrap">{empty}{rows}</div>
+  <div class="wrap" id="dl-list">{empty}{rows}</div>
 <script>
-  document.getElementById('clear').onclick = () => window.ipc.postMessage(JSON.stringify({{ c: 'clear_downloads' }}));
-  document.querySelectorAll('[data-open]').forEach(b => {{
-    b.onclick = () => window.ipc.postMessage(JSON.stringify({{ c: 'open_download', i: +b.getAttribute('data-open') }}));
-  }});
-  document.querySelectorAll('[data-rev]').forEach(b => {{
-    b.onclick = () => window.ipc.postMessage(JSON.stringify({{ c: 'reveal_download', i: +b.getAttribute('data-rev') }}));
-  }});
+  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
+  const listEl = document.getElementById('dl-list');
+  const subEl = document.getElementById('dl-sub');
+  const searchEl = document.getElementById('dl-search');
+  let allItems = {initial_json};
+  function esc(s) {{ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+  function fmtBytes(n) {{
+    if (!n || n <= 0) return '0 B';
+    const u = ['B', 'KB', 'MB', 'GB'];
+    let i = 0; let v = n;
+    while (v >= 1024 && i < u.length - 1) {{ v /= 1024; i++; }}
+    return (i === 0 ? v : v.toFixed(1)) + ' ' + u[i];
+  }}
+  function bindActs(root) {{
+    root.querySelectorAll('[data-open]').forEach(b => b.onclick = () => post({{ c: 'open_download', i: +b.getAttribute('data-open') }}));
+    root.querySelectorAll('[data-keep]').forEach(b => b.onclick = () => post({{ c: 'keep_download', i: +b.getAttribute('data-keep') }}));
+    root.querySelectorAll('[data-discard]').forEach(b => b.onclick = () => post({{ c: 'discard_download', i: +b.getAttribute('data-discard') }}));
+    root.querySelectorAll('[data-rev]').forEach(b => b.onclick = () => post({{ c: 'reveal_download', i: +b.getAttribute('data-rev') }}));
+    root.querySelectorAll('[data-pause]').forEach(b => b.onclick = () => post({{ c: 'pause_download', i: +b.getAttribute('data-pause') }}));
+    root.querySelectorAll('[data-res]').forEach(b => b.onclick = () => post({{ c: 'resume_download', i: +b.getAttribute('data-res') }}));
+    root.querySelectorAll('[data-can]').forEach(b => b.onclick = () => post({{ c: 'cancel_download', i: +b.getAttribute('data-can') }}));
+    root.querySelectorAll('[data-rem]').forEach(b => b.onclick = () => post({{ c: 'remove_download', i: +b.getAttribute('data-rem') }}));
+    root.querySelectorAll('[data-retry]').forEach(b => b.onclick = () => post({{ c: 'retry_download', i: +b.getAttribute('data-retry') }}));
+  }}
+  function renderList() {{
+    const q = (searchEl.value || '').trim().toLowerCase();
+    const filtered = allItems.slice().reverse().filter(d => !q || (d.filename || '').toLowerCase().includes(q) || (d.url || '').toLowerCase().includes(q));
+    subEl.textContent = allItems.length + ' items \u00b7 Ctrl+J';
+    if (!filtered.length) {{
+      listEl.innerHTML = '<div class="empty">' + (allItems.length ? 'No matching downloads' : 'Files you download appear here') + '</div>';
+      return;
+    }}
+    listEl.innerHTML = filtered.map(d => {{
+      const inProg = d.status === 'in_progress';
+      const pct = d.total_bytes > 0 ? Math.min(100, Math.round(d.bytes_received * 100 / d.total_bytes)) : 0;
+      const cls = inProg ? (d.paused ? '' : 'prog') : (d.status === 'completed' ? 'ok' : 'err');
+      const txt = inProg ? (d.paused ? 'Paused' : (d.total_bytes > 0 ? ('Downloading ' + pct + '%') : 'Downloading\u2026')) : (d.status === 'completed' ? 'Completed' : 'Failed / Cancelled');
+      const warn = d.dangerous ? '<span class="warn">&#9888; Executable / potentially dangerous</span>' : '';
+      const spd = (inProg && !d.paused && d.speed_bps > 0) ? (' &middot; ' + fmtBytes(d.speed_bps) + '/s') : '';
+      const sz = d.total_bytes > 0 ? ('<div class="meta">' + fmtBytes(d.bytes_received) + ' / ' + fmtBytes(d.total_bytes) + spd + '</div>') : (d.bytes_received > 0 ? ('<div class="meta">' + fmtBytes(d.bytes_received) + '</div>') : '');
+      const prog = inProg ? ('<div class="prog"><div class="bar" style="width:' + (d.total_bytes > 0 ? pct : 35) + '%;' + (d.paused ? 'opacity:.45;' : '') + '"></div></div>') : '';
+      let acts = '';
+      if (inProg) {{
+        acts = (d.paused ? '<button class="btn pri" data-res="' + d.id + '">Resume</button>' : '<button class="btn" data-pause="' + d.id + '">Pause</button>')
+          + '<button class="btn danger" data-can="' + d.id + '">Cancel</button>';
+      }} else if (d.status === 'completed') {{
+        const safety = (d.dangerous && !d.danger_kept)
+          ? ('<button class="btn" data-keep="' + d.id + '">Keep</button><button class="btn danger" data-discard="' + d.id + '">Discard</button>')
+          : '';
+        acts = (d.dangerous ? safety : '<button class="btn pri" data-open="' + d.id + '">Open</button>')
+          + '<button class="btn" data-rev="' + d.id + '">Show in folder</button>'
+          + '<button class="btn" data-rem="' + d.id + '">Remove</button>';
+      }} else {{
+        acts = '<button class="btn pri" data-retry="' + d.id + '">Retry</button><button class="btn" data-rem="' + d.id + '">Remove</button>';
+      }}
+      return '<div class="card"><div class="top"><span class="name">' + esc(d.filename || 'download') + '</span><span class="badge ' + cls + '">' + txt + '</span>' + warn + '</div>'
+        + sz + prog + '<div class="meta">' + esc(d.url) + '</div><div class="meta">' + esc(d.path) + '</div><div class="acts">' + acts + '</div></div>';
+    }}).join('');
+    bindActs(listEl);
+  }}
+  window.updateDownloads = (items) => {{
+    allItems = Array.isArray(items) ? items : [];
+    renderList();
+  }};
+  document.getElementById('clear').onclick = () => post({{ c: 'clear_downloads' }});
+  searchEl.oninput = renderList;
+  bindActs(document);
 </script>
 </body></html>"#,
         n = entries.len(),
     )
 }
 
-pub fn bookmarks_html(entries: &[Bookmark]) -> String {
-    let mut rows = String::new();
-    for (idx, b) in entries.iter().enumerate() {
-        let title = html_escape(if b.title.is_empty() { &b.url } else { &b.title });
-        let url = html_escape(&b.url);
-        rows.push_str(&format!(
-            "<div class=\"row\" data-u=\"{url}\"><span class=\"dot\">&#9733;</span><span class=\"grow\"><div class=\"t\">{title}</div><div class=\"u\">{url}</div></span><button class=\"btn\" data-del=\"{idx}\">Remove</button></div>"
+pub fn bookmarks_html(entries: &[Bookmark], saved_folders: &[String], pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
+    let mut folder_list: Vec<String> = Vec::new();
+    for f in saved_folders {
+        let clean = crate::storage::sanitize_bookmark_folder(f);
+        if !clean.is_empty() && !folder_list.iter().any(|x| x == &clean) {
+            folder_list.push(clean);
+        }
+    }
+    for b in entries {
+        let clean = crate::storage::sanitize_bookmark_folder(&b.folder);
+        if !clean.is_empty() && !folder_list.iter().any(|x| x == &clean) {
+            folder_list.push(clean);
+        }
+    }
+    let root_count = entries.iter().filter(|b| b.folder.is_empty()).count();
+    let mut tree_items = format!(
+        "<button class=\"tree-item on\" data-tfolder=\"__all__\"><span>&#128218; Bookmarks</span><span class=\"cnt\">{}</span></button>\
+         <button class=\"tree-item\" data-tfolder=\"\"><span>&#11088; Bookmarks bar</span><span class=\"cnt\">{root_count}</span></button>",
+        entries.len()
+    );
+    let mut folder_opts = String::from("<option value=\"\">Bookmarks bar</option>");
+    for f in &folder_list {
+        let count = entries.iter().filter(|b| &b.folder == f).count();
+        let f_esc = html_escape(f);
+        folder_opts.push_str(&format!("<option value=\"{f_esc}\">{f_esc}</option>"));
+        tree_items.push_str(&format!(
+            "<div class=\"tree-row\">\
+               <button class=\"tree-item\" data-tfolder=\"{f_esc}\"><span>&#128193; {f_esc}</span><span class=\"cnt\">{count}</span></button>\
+               <div class=\"tree-acts\">\
+                 <button class=\"icon-btn\" data-fren=\"{f_esc}\" title=\"Rename\">&#9998;</button>\
+                 <button class=\"icon-btn danger\" data-fdel=\"{f_esc}\" title=\"Delete\">&times;</button>\
+               </div>\
+             </div>"
         ));
     }
-    let empty = if entries.is_empty() {
-        "<div class=\"empty\">No bookmarks yet</div>"
+
+    let mut rows = String::new();
+    for (idx, b) in entries.iter().enumerate() {
+        let title_raw = if b.title.trim().is_empty() {
+            &b.url
+        } else {
+            &b.title
+        };
+        let title = html_escape(title_raw);
+        let url = html_escape(&b.url);
+        let f_esc = html_escape(&b.folder);
+        let badge = if b.folder.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=\"fbadge\">&#128193; {f_esc}</span>")
+        };
+        let mut row_opts = format!(
+            "<option value=\"\"{}>Bookmarks bar</option>",
+            if b.folder.is_empty() { " selected" } else { "" }
+        );
+        for f in &folder_list {
+            let opt_esc = html_escape(f);
+            let sel = if &b.folder == f { " selected" } else { "" };
+            row_opts.push_str(&format!("<option value=\"{opt_esc}\"{sel}>{opt_esc}</option>"));
+        }
+        rows.push_str(&format!(
+            "<div class=\"row\" data-idx=\"{idx}\" data-folder=\"{f_esc}\" data-u=\"{url}\" data-q=\"{title} {url} {f_esc}\">\
+               <span class=\"dot\">&#9733;</span>\
+               <span class=\"grow\"><div class=\"t\">{title}{badge}</div><div class=\"u\">{url}</div>\
+                 <div class=\"edit-box hidden\" data-edit-box=\"{idx}\">\
+                   <input class=\"inp\" data-edit-title=\"{idx}\" value=\"{title}\" placeholder=\"Title\">\
+                   <input class=\"inp\" data-edit-url=\"{idx}\" value=\"{url}\" placeholder=\"URL\" style=\"min-width:220px;\">\
+                   <select class=\"inp\" data-edit-folder=\"{idx}\">{row_opts}</select>\
+                   <button class=\"btn pri\" data-edit-save=\"{idx}\">Save</button>\
+                   <button class=\"btn\" data-edit-cancel=\"{idx}\">Cancel</button>\
+                 </div>\
+               </span>\
+               <div class=\"row-acts\">\
+                 <button class=\"btn\" data-ren=\"{idx}\" title=\"More actions\">Rename</button>\
+                 <button class=\"btn danger\" data-del=\"{idx}\">Delete</button>\
+               </div>\
+             </div>"
+        ));
+    }
+    let _ = folder_opts;
+    let empty_cls = if entries.is_empty() { "" } else { " hidden" };
+    format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Bookmark manager</title><style>
+  {vars}
+  html,body {{ margin:0; min-height:100%; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:18px 24px 14px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
+  .sub {{ color:var(--fg2); font-size:12px; }}
+  .tools {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .search {{ height:34px; width:210px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px; font:13px system-ui,sans-serif; outline:none; }}
+  .search:focus {{ border-color:var(--accent); }}
+  .inp {{ height:32px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:12.5px system-ui,sans-serif; outline:none; }}
+  .inp:focus {{ border-color:var(--accent); }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:5px 12px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
+  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  .btn:hover {{ background:var(--hover); }}
+  .layout {{ display:flex; align-items:flex-start; min-height:calc(100vh - 76px); }}
+  .tree {{ width:248px; flex:0 0 auto; padding:14px 10px; border-right:1px solid var(--bord); display:flex; flex-direction:column; gap:4px; }}
+  .tree-row {{ display:flex; align-items:center; gap:2px; }}
+  .tree-item {{ flex:1 1 auto; display:flex; align-items:center; justify-content:space-between; gap:6px; border:0; background:transparent; color:var(--fg); border-radius:16px; padding:8px 12px; font:13px system-ui,sans-serif; cursor:pointer; text-align:left; overflow:hidden; }}
+  .tree-item:hover {{ background:var(--hover); }}
+  .tree-item.on {{ background:var(--accent-soft); color:var(--accent); font-weight:600; }}
+  .cnt {{ font-size:11px; color:var(--fg2); }}
+  .tree-acts {{ display:flex; gap:2px; flex:0 0 auto; }}
+  .icon-btn {{ border:0; background:transparent; color:var(--fg2); width:24px; height:24px; border-radius:50%; cursor:pointer; font-size:13px; }}
+  .icon-btn:hover {{ background:var(--hover); color:var(--fg); }}
+  .icon-btn.danger:hover {{ color:var(--danger); }}
+  .main {{ flex:1 1 auto; min-width:0; padding:16px 24px 40px; }}
+  .fren-bar {{ display:flex; align-items:center; gap:8px; padding:10px 14px; margin-bottom:12px; background:var(--card); border:1px solid var(--bord); border-radius:10px; }}
+  .list-card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; overflow:hidden; }}
+  .row {{ display:flex; gap:12px; align-items:center; padding:10px 16px; cursor:pointer; border-bottom:1px solid var(--bord); }}
+  .row:last-child {{ border-bottom:0; }}
+  .row:hover {{ background:var(--hover); }}
+  .dot {{ color:#f4b400; font-size:16px; flex:0 0 auto; }}
+  .grow {{ flex:1 1 auto; overflow:hidden; }}
+  .t {{ white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; display:flex; align-items:center; gap:8px; }}
+  .fbadge {{ font-size:11px; padding:1px 7px; border-radius:10px; background:var(--omni); color:var(--fg2); font-weight:400; }}
+  .u {{ color:var(--fg2); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }}
+  .row-acts {{ display:flex; gap:6px; flex:0 0 auto; }}
+  .edit-box {{ display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }}
+  .empty {{ padding:42px; color:var(--fg2); text-align:center; }}
+  .hidden {{ display:none !important; }}
+</style></head>
+<body>
+  <header>
+    <div><h1>Bookmark manager</h1><div class="sub">Bookmarks &middot; {n} saved</div></div>
+    <div class="tools">
+      <input class="search" id="bm-search" placeholder="Search bookmarks">
+      <input class="inp" id="bm-folder-inp" placeholder="Folder name" style="width:140px;">
+      <button class="btn" id="bm-add-folder">Add folder</button>
+      <button class="btn" id="bm-sort">Sort by name</button>
+      <button class="btn" id="bm-import-html">Import bookmarks HTML</button>
+      <button class="btn" id="bm-export-html">Export bookmarks</button>
+      <button class="btn pri" id="bm-sync">&#128260; Import from Chrome</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside class="tree">{tree_items}</aside>
+    <main class="main">
+      <div class="fren-bar hidden" id="fren-bar">
+        <span class="sub">Rename</span>
+        <input class="inp" id="fren-inp" placeholder="Folder name">
+        <button class="btn pri" id="fren-save">Save</button>
+        <button class="btn" id="fren-cancel">Cancel</button>
+      </div>
+      <div class="empty{empty_cls}" id="bm-empty">Empty</div>
+      <div class="list-card" id="bm-list">{rows}</div>
+    </main>
+  </div>
+<script>
+  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
+  const savedFolder = sessionStorage.getItem('rc_bm_folder');
+  let activeFolder = (savedFolder !== null && Array.from(document.querySelectorAll('[data-tfolder]')).some(b => (b.getAttribute('data-tfolder') || '') === savedFolder))
+    ? savedFolder
+    : '__all__';
+  let renamingFolder = '';
+  const searchEl = document.getElementById('bm-search');
+  const listEl = document.getElementById('bm-list');
+  const emptyEl = document.getElementById('bm-empty');
+  const frenBar = document.getElementById('fren-bar');
+  const frenInp = document.getElementById('fren-inp');
+  document.querySelectorAll('[data-tfolder]').forEach(x => x.classList.toggle('on', (x.getAttribute('data-tfolder') || '') === activeFolder));
+  function applyFilter() {{
+    const q = (searchEl.value || '').trim().toLowerCase();
+    let vis = 0;
+    listEl.querySelectorAll('.row[data-u]').forEach(r => {{
+      const f = r.getAttribute('data-folder') || '';
+      const txt = (r.getAttribute('data-q') || '').toLowerCase();
+      const folderOk = q ? true : (activeFolder === '__all__' || f === activeFolder);
+      const show = folderOk && (!q || txt.includes(q));
+      r.classList.toggle('hidden', !show);
+      if (show) vis++;
+    }});
+    listEl.classList.toggle('hidden', vis === 0);
+    emptyEl.classList.toggle('hidden', vis > 0);
+  }}
+  document.getElementById('bm-sync').onclick = () => post({{ c: 'sync_chrome_data', s: '' }});
+  document.getElementById('bm-import-html').onclick = () => post({{ c: 'import_bookmarks_html' }});
+  document.getElementById('bm-export-html').onclick = () => post({{ c: 'export_bookmarks_html' }});
+  document.getElementById('bm-sort').onclick = () => post({{ c: 'bookmark_sort', s: activeFolder }});
+  const folderInp = document.getElementById('bm-folder-inp');
+  const submitNewFolder = () => {{
+    const nm = (folderInp.value || '').trim();
+    if (nm) post({{ c: 'bookmark_add_folder', name: nm }});
+  }};
+  document.getElementById('bm-add-folder').onclick = submitNewFolder;
+  folderInp.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') submitNewFolder(); }});
+  document.querySelectorAll('[data-tfolder]').forEach(btn => {{
+    btn.onclick = () => {{
+      activeFolder = btn.getAttribute('data-tfolder') || '';
+      sessionStorage.setItem('rc_bm_folder', activeFolder);
+      document.querySelectorAll('[data-tfolder]').forEach(x => x.classList.toggle('on', x === btn));
+      applyFilter();
+    }};
+  }});
+  document.querySelectorAll('[data-fren]').forEach(btn => {{
+    btn.onclick = (e) => {{
+      e.stopPropagation();
+      renamingFolder = btn.getAttribute('data-fren') || '';
+      frenInp.value = renamingFolder;
+      frenBar.classList.remove('hidden');
+      frenInp.focus();
+      frenInp.select();
+    }};
+  }});
+  document.getElementById('fren-save').onclick = () => {{
+    const nm = (frenInp.value || '').trim();
+    if (renamingFolder && nm) {{
+      if (activeFolder === renamingFolder) sessionStorage.setItem('rc_bm_folder', nm);
+      post({{ c: 'bookmark_rename_folder', g_name: renamingFolder, name: nm }});
+    }}
+  }};
+  document.getElementById('fren-cancel').onclick = () => frenBar.classList.add('hidden');
+  document.querySelectorAll('[data-fdel]').forEach(btn => {{
+    btn.onclick = (e) => {{
+      e.stopPropagation();
+      post({{ c: 'bookmark_delete_folder', name: btn.getAttribute('data-fdel') }});
+    }};
+  }});
+  searchEl.oninput = applyFilter;
+  listEl.querySelectorAll('.row[data-u]').forEach(r => {{
+    r.onclick = (e) => {{
+      if (e.target.closest('.row-acts') || e.target.closest('.edit-box')) return;
+      post({{ c: 'nav', u: r.getAttribute('data-u') }});
+    }};
+  }});
+  listEl.querySelectorAll('[data-ren]').forEach(b => {{
+    b.onclick = (e) => {{
+      e.stopPropagation();
+      const idx = b.getAttribute('data-ren');
+      const box = listEl.querySelector('[data-edit-box="' + idx + '"]');
+      if (box) box.classList.toggle('hidden');
+    }};
+  }});
+  listEl.querySelectorAll('[data-edit-cancel]').forEach(b => {{
+    b.onclick = (e) => {{
+      e.stopPropagation();
+      const idx = b.getAttribute('data-edit-cancel');
+      const box = listEl.querySelector('[data-edit-box="' + idx + '"]');
+      if (box) box.classList.add('hidden');
+    }};
+  }});
+  listEl.querySelectorAll('[data-edit-save]').forEach(b => {{
+    b.onclick = (e) => {{
+      e.stopPropagation();
+      const idx = +b.getAttribute('data-edit-save');
+      const t = listEl.querySelector('[data-edit-title="' + idx + '"]');
+      const u = listEl.querySelector('[data-edit-url="' + idx + '"]');
+      const f = listEl.querySelector('[data-edit-folder="' + idx + '"]');
+      post({{ c: 'bookmark_rename', i: idx, name: t ? t.value : '', u: u ? u.value : '', s: f ? f.value : '' }});
+    }};
+  }});
+  listEl.querySelectorAll('[data-del]').forEach(b => {{
+    b.onclick = (e) => {{
+      e.stopPropagation();
+      post({{ c: 'bookmark_remove', i: +b.getAttribute('data-del') }});
+    }};
+  }});
+  applyFilter();
+</script>
+</body></html>"#,
+        n = entries.len(),
+    )
+}
+
+/// Chrome net-error presentation (copy verbatim from `rea-notes/error-pages.md`).
+pub struct ErrorCopy {
+    pub title: &'static str,
+    pub message: String,
+    pub code: String,
+}
+
+/// Turn our raw navigation-failure reason into the title/message Chrome shows,
+/// and pull the `ERR_*` / cert code out for the "Details" disclosure.
+pub fn error_copy(url: &str, reason: &str) -> ErrorCopy {
+    let code = reason
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .filter(|c| c.starts_with("ERR_"))
+        .unwrap_or("")
+        .to_string();
+    let raw_host = host_of(url);
+    let host = if raw_host.is_empty() {
+        url.trim().to_string()
     } else {
-        ""
+        raw_host
+    };
+    let h = html_escape(&host);
+    let url_esc = html_escape(&url.chars().take(300).collect::<String>());
+    let reason_l = reason.to_ascii_lowercase();
+    if code.starts_with("ERR_PROCESS_FAILED") {
+        return ErrorCopy {
+            title: "Aw, Snap!",
+            message: "Something went wrong while displaying this webpage.".to_string(),
+            code,
+        };
+    }
+    if code.starts_with("ERR_CERT") || reason_l.contains("ssl certificate") {
+        return ErrorCopy {
+            title: "Your connection is not private",
+            message: format!(
+                "Attackers might be trying to steal your information from <strong>{h}</strong> (for example, passwords, messages, or credit cards)."
+            ),
+            code,
+        };
+    }
+    let down = format!(
+        "The webpage at <strong>{url_esc}</strong> might be temporarily down or it may have moved permanently to a new web address."
+    );
+    let (title, message) = match code.as_str() {
+        "ERR_PROCESS_FAILED" => (
+            "Aw, Snap!",
+            "Something went wrong while displaying this webpage.".to_string(),
+        ),
+        "ERR_NAME_NOT_RESOLVED" => (
+            "This site can\u{2019}t be reached",
+            format!(
+                "<strong>{h}</strong>\u{2019}s server IP address could not be found. Check if there is a typo in <span>{h}</span>."
+            ),
+        ),
+        "ERR_CONNECTION_TIMED_OUT" => (
+            "This site can\u{2019}t be reached",
+            format!("<strong>{h}</strong> took too long to respond."),
+        ),
+        "ERR_CONNECTION_REFUSED" => (
+            "This site can\u{2019}t be reached",
+            format!("<strong>{h}</strong> refused to connect."),
+        ),
+        "ERR_CONNECTION_RESET" => (
+            "This site can\u{2019}t be reached",
+            "The connection was reset.".to_string(),
+        ),
+        "ERR_CONNECTION_ABORTED" => (
+            "This site can\u{2019}t be reached",
+            "The connection was aborted.".to_string(),
+        ),
+        "ERR_INTERNET_DISCONNECTED" => (
+            "No internet connection",
+            "Check your connection, then try again.".to_string(),
+        ),
+        "ERR_INVALID_RESPONSE" | "ERR_TOO_MANY_REDIRECTS" => {
+            ("This page isn\u{2019}t working", down)
+        }
+        _ => ("This site can\u{2019}t be reached", down),
+    };
+    ErrorCopy { title, message, code }
+}
+
+pub fn error_html(url: &str, reason: &str, pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
+    let copy = error_copy(url, reason);
+    let shown_url = html_escape(&url.chars().take(300).collect::<String>());
+    let url_json = json_for_script(url, "\"rustchrome://newtab\"");
+    let details = if copy.code.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<details class=\"det\"><summary>Details</summary><div class=\"code\">{}</div></details>",
+            html_escape(&copy.code)
+        )
     };
     format!(
         r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>Bookmarks</title><style>
-  html,body {{ margin:0; height:100%; }}
-  body {{ background:#fff; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ padding:22px 28px 12px; border-bottom:1px solid #dadce0; }}
-  h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
-  .sub {{ color:#5f6368; font-size:12px; }}
-  .row {{ display:flex; gap:12px; align-items:center; padding:10px 28px; cursor:pointer; border-bottom:1px solid #f1f3f4; }}
-  .row:hover {{ background:#f8f9fa; }}
-  .dot {{ color:#f4b400; font-size:16px; }}
-  .grow {{ flex:1 1 auto; overflow:hidden; }}
-  .t {{ white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; }}
-  .u {{ color:#5f6368; font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }}
-  .btn {{ border:1px solid #dadce0; background:#fff; color:#202124; border-radius:16px; padding:4px 12px; font:12px system-ui,sans-serif; cursor:pointer; }}
-  .btn:hover {{ background:#fce8e6; border-color:#f28b82; color:#c5221f; }}
-  .empty {{ padding:40px; color:#5f6368; text-align:center; }}
-</style></head>
-<body>
-  <header><h1>Bookmarks</h1><div class="sub">{n} saved</div></header>
-  {empty}{rows}
-<script>
-  document.querySelectorAll('.row[data-u]').forEach(r => {{
-    r.onclick = (e) => {{
-      if (e.target.hasAttribute('data-del')) return;
-      window.ipc.postMessage(JSON.stringify({{ c: 'nav', u: r.getAttribute('data-u') }}));
-    }};
-  }});
-  document.querySelectorAll('[data-del]').forEach(b => {{
-    b.onclick = (e) => {{
-      e.stopPropagation();
-      window.ipc.postMessage(JSON.stringify({{ c: 'bookmark_remove', i: +b.getAttribute('data-del') }}));
-    }};
-  }});
-</script>
-</body></html>"#,
-        n = entries.len(),
-    )
-}
-
-pub fn error_html(url: &str, reason: &str) -> String {
-    let shown_url = html_escape(&url.chars().take(300).collect::<String>());
-    let shown_reason = html_escape(reason);
-    let url_json = json_for_script(url, "\"rustchrome://newtab\"");
-    format!(
-        r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>Page failed to load</title><style>
+<html><head><meta charset="utf-8"><title>{title}</title><style>
+  {vars}
   html,body {{ margin:0; height:100%; }}
   body {{
     display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px;
-    background:#fff; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; padding:32px; text-align:center;
+    background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; padding:32px; text-align:center;
   }}
-  .icon {{ font-size:48px; color:#5f6368; }}
+  .icon {{ font-size:52px; color:var(--fg2); line-height:1; }}
   h1 {{ margin:0; font-size:22px; font-weight:500; }}
-  .url {{ font-family:ui-monospace,Consolas,monospace; font-size:12.5px; color:#5f6368;
-          background:#f1f3f4; border-radius:8px; padding:8px 12px; max-width:640px; word-break:break-all; }}
-  .reason {{ color:#c5221f; font-size:13px; }}
-  .row {{ display:flex; gap:10px; margin-top:8px; }}
-  button {{ border:1px solid #dadce0; border-radius:18px; padding:8px 20px; font:600 13px system-ui,sans-serif; cursor:pointer; background:#fff; color:#202124; }}
-  button.pri {{ border:0; background:#1a73e8; color:#fff; }}
+  .msg {{ max-width:620px; line-height:1.65; color:var(--fg); }}
+  .msg strong {{ font-weight:600; }}
+  .url {{ font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--fg2);
+          background:var(--omni); border-radius:8px; padding:7px 12px; max-width:640px; word-break:break-all; }}
+  .det {{ color:var(--fg2); font-size:12px; }}
+  .det summary {{ cursor:pointer; }}
+  .code {{ font-family:ui-monospace,Consolas,monospace; background:var(--omni); border-radius:6px;
+           padding:6px 10px; margin-top:6px; }}
+  .row {{ display:flex; gap:10px; margin-top:6px; }}
+  button {{ border:1px solid var(--bord); border-radius:18px; padding:8px 20px; font:600 13px system-ui,sans-serif; cursor:pointer; background:var(--card); color:var(--fg); }}
+  button.pri {{ border:0; background:var(--accent); color:var(--accent-fg); }}
 </style></head>
 <body>
-  <div class="icon">&#9888;</div>
-  <h1>This site can&rsquo;t be reached</h1>
+  <div class="icon">&#9785;</div>
+  <h1>{title}</h1>
+  <div class="msg">{message}</div>
   <div class="url">{shown_url}</div>
-  <div class="reason">{shown_reason}</div>
   <div class="row">
     <button class="pri" id="retry">Reload</button>
     <button id="home">Back to New Tab</button>
   </div>
+  {details}
 <script>
   const TARGET = {url_json};
   document.getElementById('retry').onclick = () => window.ipc.postMessage(JSON.stringify({{ c: 'nav', u: TARGET }}));
   document.getElementById('home').onclick = () => window.ipc.postMessage(JSON.stringify({{ c: 'nav', u: 'rustchrome://newtab' }}));
 </script>
-</body></html>"#
+</body></html>"#,
+        title = copy.title,
+        message = copy.message,
     )
 }
 
-pub fn settings_html(s: &Settings, incognito: bool, env_hw_accel: bool) -> String {
+pub fn settings_html(
+    s: &Settings,
+    incognito: bool,
+    env_hw_accel: bool,
+    chrome_profiles: &[ChromeProfileInfo],
+    sync_status: &str,
+    pal: &ThemePalette,
+) -> String {
+    let vars = pal.css_vars();
+    let swatches_style = swatch_css();
+    let swatches_html = render_color_swatches(&s.theme_color, &pal.seed_hex);
     let home = html_escape(&s.home);
     let search_val = html_escape(&s.search_url);
-    let dark_checked = if s.theme == "dark" { "checked" } else { "" };
+    let light_on = if !pal.dark { " on" } else { "" };
+    let dark_on = if pal.dark { " on" } else { "" };
     let ad_checked = if s.adblock { "checked" } else { "" };
-    let restore_checked = if s.restore_session { "checked" } else { "" };
     let hw_checked = if s.hardware_acceleration { "checked" } else { "" };
+    let pw_checked = if s.password_autosave { "checked" } else { "" };
+    let show_home_checked = if s.show_home_button { "checked" } else { "" };
+    let vtabs_checked = if s.vertical_tabs { "checked" } else { "" };
+    let bmbar_checked = if s.show_bookmarks_bar { "checked" } else { "" };
+    let ask_dl_checked = if s.ask_download_location { "checked" } else { "" };
+    let show_dl_done_checked = if s.show_downloads_when_done {
+        "checked"
+    } else {
+        ""
+    };
+    let gpc_checked = if s.send_gpc { "checked" } else { "" };
+    let tp_checked = if s.block_third_party_trackers {
+        "checked"
+    } else {
+        ""
+    };
+    let custom_filter_domains: usize = s.filter_lists.iter().map(|f| f.domains).sum();
+    let total_filter_rules = crate::adblock::BLOCKED.len() + custom_filter_domains;
+    let mut filter_rows = String::new();
+    for fl in &s.filter_lists {
+        let f_esc = html_escape(&fl.name);
+        filter_rows.push_str(&format!(
+            "<div class=\"ex-row\"><span><b>{f_esc}</b> ({} domains)</span><button class=\"btn\" data-rm-filter=\"{f_esc}\">Remove</button></div>",
+            fl.domains
+        ));
+    }
+    if filter_rows.is_empty() {
+        filter_rows = "<div class=\"muted\">No custom hosts/domain lists imported yet.</div>".into();
+    }
+    let mut sleep_opts = String::new();
+    for (secs, label) in [
+        (0u64, "Off"),
+        (300, "5 minutes"),
+        (900, "15 minutes"),
+        (1800, "30 minutes"),
+    ] {
+        let sel = if s.sleep_timeout_secs == secs {
+            " selected"
+        } else {
+            ""
+        };
+        sleep_opts.push_str(&format!("<option value=\"{secs}\"{sel}>{label}</option>"));
+    }
+    let mut sleep_ex_rows = String::new();
+    for site in &s.sleep_exceptions {
+        let site_esc = html_escape(site);
+        sleep_ex_rows.push_str(&format!(
+            "<div class=\"ex-row\"><span>{site_esc}</span><button class=\"btn\" data-rm-sleep=\"{site_esc}\">Remove</button></div>"
+        ));
+    }
+    if sleep_ex_rows.is_empty() {
+        sleep_ex_rows = "<div class=\"muted\">No excluded sites yet. Add messaging or mail hosts to keep them awake.</div>".into();
+    }
+    let startup_mode = s.effective_startup_mode();
+    let st_newtab_chk = if startup_mode == crate::storage::StartupMode::NewTab {
+        "checked"
+    } else {
+        ""
+    };
+    let st_cont_chk = if startup_mode == crate::storage::StartupMode::Continue {
+        "checked"
+    } else {
+        ""
+    };
+    let st_spec_chk = if startup_mode == crate::storage::StartupMode::Specific {
+        "checked"
+    } else {
+        ""
+    };
+    let mut startup_rows = String::new();
+    for (idx, u) in s.startup_urls.iter().enumerate() {
+        let u_esc = html_escape(u);
+        startup_rows.push_str(&format!(
+            "<div class=\"ex-row\"><span>{u_esc}</span><button class=\"btn\" data-rm-startup=\"{idx}\">Remove</button></div>"
+        ));
+    }
+    if startup_rows.is_empty() {
+        startup_rows = "<div class=\"muted\">No specific startup pages added yet.</div>".into();
+    }
+    let dl_loc_display = if s.downloads_location.trim().is_empty() {
+        "%USERPROFILE%\\Downloads (default)".to_string()
+    } else {
+        s.downloads_location.clone()
+    };
+    let dl_loc_esc = html_escape(&dl_loc_display);
+    let zoom_pct = (s.zoom * 100.0).round() as i32;
+    let mut zoom_opts = String::new();
+    for pct in [75, 80, 90, 100, 110, 125, 150] {
+        let val = format!("{:.2}", pct as f64 / 100.0);
+        let sel = if (zoom_pct - pct).abs() <= 2 {
+            " selected"
+        } else {
+            ""
+        };
+        zoom_opts.push_str(&format!("<option value=\"{val}\"{sel}>{pct}%</option>"));
+    }
+    let mut lang_opts = String::new();
+    for (code, label) in [
+        ("en-US", "English (United States)"),
+        ("id", "Indonesian (Bahasa Indonesia)"),
+        ("en-GB", "English (United Kingdom)"),
+        ("ja", "Japanese"),
+        ("ko", "Korean"),
+        ("zh-CN", "Chinese (Simplified)"),
+        ("es", "Spanish"),
+        ("fr", "French"),
+        ("de", "German"),
+        ("pt-BR", "Portuguese (Brazil)"),
+    ] {
+        let sel = if s.language.eq_ignore_ascii_case(code) {
+            " selected"
+        } else {
+            ""
+        };
+        lang_opts.push_str(&format!("<option value=\"{code}\"{sel}>{label}</option>"));
+    }
     let hw_restart_note = if s.hardware_acceleration != env_hw_accel {
         "<div class=\"note\">Hardware acceleration changed. Restart rust-chrome for this change to take effect.</div>"
     } else {
         ""
     };
+    let auto_sync_checked = if s.auto_sync_chrome { "checked" } else { "" };
+    let mut prof_opts = String::new();
+    for p in chrome_profiles {
+        let dir_esc = html_escape(&p.dir_name);
+        let name_esc = html_escape(&p.display_name);
+        let star = if p.is_last_used { " (Last used)" } else { "" };
+        let sel = if s.linked_chrome_profile.as_deref() == Some(p.dir_name.as_str())
+            || (s.linked_chrome_profile.is_none() && p.is_last_used)
+        {
+            " selected"
+        } else {
+            ""
+        };
+        prof_opts.push_str(&format!(
+            "<option value=\"{dir_esc}\"{sel}>{name_esc} ({dir_esc}){star}</option>"
+        ));
+    }
+    if prof_opts.is_empty() {
+        prof_opts = "<option value=\"\">No Chrome profiles found</option>".into();
+    }
+    let linked_info = if let Some(dir) = s.linked_chrome_profile.as_deref() {
+        let label = chrome_profiles
+            .iter()
+            .find(|p| p.dir_name == dir)
+            .map(|p| format!("{} ({})", p.display_name, p.dir_name))
+            .unwrap_or_else(|| dir.to_string());
+        format!(
+            "<div class=\"linked-box\"><div><b>Linked 1-to-1 with Chrome:</b> {}</div><div style=\"display:flex;gap:6px;flex-wrap:wrap;\"><button class=\"btn pri\" id=\"s-sync-now\">&#128260; Sync Now</button><button class=\"btn\" id=\"s-unlink\">Unlink</button></div></div>",
+            html_escape(&label)
+        )
+    } else {
+        "<div class=\"muted\">Not linked to a Chrome profile yet. Pick one below to mirror its theme, colors, search engine, bookmarks, and extensions.</div>".into()
+    };
+    let sync_banner = if sync_status.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div class=\"status\">{}</div>",
+            html_escape(sync_status)
+        )
+    };
     let presets = [
         ("Google", "https://www.google.com/search?q={}"),
         ("Bing", "https://www.bing.com/search?q={}"),
         ("DuckDuckGo", "https://duckduckgo.com/?q={}"),
+        ("Yahoo", "https://search.yahoo.com/search?p={}"),
     ];
     let mut matched_preset = false;
     let mut search_opts = String::new();
@@ -539,60 +1486,271 @@ pub fn settings_html(s: &Settings, incognito: bool, env_hw_accel: bool) -> Strin
     if ex_rows.is_empty() {
         ex_rows = "<div class=\"muted\">No paused sites</div>".into();
     }
+    let mut perm_hosts: Vec<(&String, &crate::storage::SitePermissions)> = s
+        .permissions
+        .iter()
+        .filter(|(_, p)| !p.is_all_default())
+        .collect();
+    perm_hosts.sort_by(|a, b| a.0.cmp(b.0));
+    let mut perm_rows = String::new();
+    for (host, perms) in perm_hosts {
+        let h_esc = html_escape(host);
+        let mut sel_list = String::new();
+        for (kind, label) in crate::storage::SitePermissions::KINDS {
+            let cur = perms.get(kind).as_str();
+            let o_ask = if cur == "ask" { " selected" } else { "" };
+            let o_allow = if cur == "allow" { " selected" } else { "" };
+            let o_block = if cur == "block" { " selected" } else { "" };
+            sel_list.push_str(&format!(
+                "<label class=\"perm-chip\"><span>{label}</span><select class=\"inp perm-sel\" data-perm-host=\"{h_esc}\" data-perm-kind=\"{kind}\"><option value=\"ask\"{o_ask}>Ask (default)</option><option value=\"allow\"{o_allow}>Allow</option><option value=\"block\"{o_block}>Block</option></select></label>"
+            ));
+        }
+        perm_rows.push_str(&format!(
+            "<div class=\"perm-card\"><div class=\"row\"><b>{h_esc}</b><button class=\"btn\" data-perm-reset=\"{h_esc}\">Reset permissions</button></div><div class=\"perm-grid\">{sel_list}</div></div>"
+        ));
+    }
+    if perm_rows.is_empty() {
+        perm_rows = "<div class=\"muted\">No site-specific permissions saved yet. Click the site information icon in the address bar on any website to manage Location, Camera, Microphone, Notifications, Clipboard, or Motion sensors.</div>".into();
+    }
     let inco_note = if incognito {
-        "<div class=\"note\">Incognito session: changes apply to this session only.</div>"
+        "<div class=\"note\">Incognito session: theme and settings changes apply temporarily to this session.</div>"
     } else {
         ""
     };
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html><head><meta charset="utf-8"><title>Settings</title><style>
+  {vars}
   html,body {{ margin:0; min-height:100%; }}
-  body {{ background:#f8f9fa; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ background:#fff; padding:22px 28px 14px; border-bottom:1px solid #dadce0; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  header {{ background:var(--tb); padding:18px 24px 14px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
   h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
-  .sub {{ color:#5f6368; font-size:12px; }}
-  .wrap {{ max-width:760px; padding:20px 28px 40px; display:flex; flex-direction:column; gap:14px; }}
-  .card {{ background:#fff; border:1px solid #dadce0; border-radius:12px; padding:14px 18px; display:flex; flex-direction:column; gap:12px; }}
-  .card h2 {{ margin:0; font-size:14px; color:#1a73e8; }}
-  .row {{ display:flex; align-items:center; justify-content:space-between; gap:12px; }}
-  .ex-row {{ display:flex; align-items:center; justify-content:space-between; padding:6px 0; border-top:1px solid #f1f3f4; }}
-  .inp {{ width:320px; height:32px; border:1px solid #dadce0; border-radius:8px; padding:0 10px; font:13px system-ui,sans-serif; }}
-  .btn {{ border:1px solid #dadce0; background:#fff; color:#202124; border-radius:16px; padding:6px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
-  .btn:hover {{ background:#f1f3f4; }}
-  .btn.pri {{ background:#1a73e8; border-color:#1a73e8; color:#fff; }}
-  .btn.danger {{ color:#c5221f; border-color:#f28b82; }}
-  .muted {{ color:#5f6368; font-size:12px; }}
-  .note {{ background:#fef7e0; color:#b06000; padding:10px 14px; border-radius:8px; font-size:12px; }}
+  .sub {{ color:var(--fg2); font-size:12px; }}
+  .layout {{ display:flex; align-items:flex-start; max-width:1080px; margin:0 auto; }}
+  .side {{ width:232px; flex:0 0 auto; padding:18px 12px; position:sticky; top:74px; display:flex; flex-direction:column; gap:4px; }}
+  .nav-item {{ display:flex; align-items:center; gap:10px; border:0; background:transparent; color:var(--fg); border-radius:18px; padding:9px 14px; font:13px system-ui,sans-serif; cursor:pointer; text-align:left; text-decoration:none; }}
+  .nav-item:hover {{ background:var(--hover); }}
+  .nav-item.on {{ background:var(--accent-soft); color:var(--accent); font-weight:600; }}
+  .wrap {{ flex:1 1 auto; min-width:0; max-width:780px; padding:18px 24px 48px; display:flex; flex-direction:column; gap:14px; }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:16px 18px; display:flex; flex-direction:column; gap:14px; scroll-margin-top:88px; }}
+  .card h2 {{ margin:0; font-size:14px; color:var(--accent); }}
+  .row {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
+  .radio-row {{ display:flex; align-items:center; gap:9px; padding:4px 0; cursor:pointer; }}
+  .radio-row input {{ accent-color:var(--accent); cursor:pointer; }}
+  .path-box {{ font-family:ui-monospace,Consolas,monospace; font-size:12px; padding:6px 10px; background:var(--omni); border:1px solid var(--bord); border-radius:8px; color:var(--fg); word-break:break-all; }}
+  .ex-row {{ display:flex; align-items:center; justify-content:space-between; padding:6px 0; border-top:1px solid var(--bord); }}
+  .perm-card {{ padding:10px 12px; border:1px solid var(--bord); border-radius:10px; background:var(--omni); display:flex; flex-direction:column; gap:8px; }}
+  .perm-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:8px; }}
+  .perm-chip {{ display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12.5px; color:var(--fg2); }}
+  .perm-sel {{ width:122px; height:28px; font-size:12px; padding:0 6px; }}
+  .inp {{ width:320px; height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:13px system-ui,sans-serif; outline:none; }}
+  .inp:focus {{ border-color:var(--accent); }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:6px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn:hover {{ background:var(--hover); }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
+  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  .seg {{ display:inline-flex; gap:4px; padding:3px; background:var(--omni); border:1px solid var(--bord); border-radius:18px; }}
+  .seg-btn {{ border:0; background:transparent; color:var(--fg2); border-radius:15px; padding:5px 14px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .seg-btn.on {{ background:var(--accent); color:var(--accent-fg); font-weight:600; }}
+  input[type=checkbox] {{ accent-color:var(--accent); transform:scale(1.15); cursor:pointer; }}
+  .muted {{ color:var(--fg2); font-size:12px; }}
+  .linked-box {{ display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:10px; font-size:12.5px; }}
+  .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:8px; font-size:12px; }}
+  .note {{ background:var(--warn-bg); color:var(--warn-fg); padding:10px 14px; border-radius:8px; font-size:12px; }}
+  {swatches_style}
 </style></head>
 <body>
-  <header><h1>Settings</h1><div class="sub">rustchrome://settings</div></header>
-  <div class="wrap">
-    {inco_note}
-    {hw_restart_note}
-    <div class="card">
-      <h2>Appearance &amp; Startup</h2>
-      <div class="row"><span>Dark theme</span><input type="checkbox" id="s-theme" {dark_checked}></div>
-      <div class="row"><span>Restore previous session tabs on launch</span><input type="checkbox" id="s-restore" {restore_checked}></div>
-      <div class="row"><span>Use hardware acceleration when available (requires restart)</span><input type="checkbox" id="s-hw" {hw_checked}></div>
-      <div class="row"><span>Home page</span><div style="display:flex;gap:6px;"><input class="inp" id="s-home" value="{home}"><button class="btn pri" id="save-home">Save</button></div></div>
-      <div class="row"><span>Search preset</span><select class="inp" id="s-search-preset">{search_opts}</select></div>
-      <div class="row"><span>Search URL template (use &#123;&#125;)</span><div style="display:flex;gap:6px;"><input class="inp" id="s-search" value="{search_val}"><button class="btn pri" id="save-search">Save</button></div></div>
-    </div>
-    <div class="card">
-      <h2>Privacy, Adblock &amp; Security</h2>
-      <div class="row"><span>Block ads and trackers</span><input type="checkbox" id="s-ad" {ad_checked}></div>
-      <div><div class="muted" style="margin-bottom:6px;">Sites with adblock paused:</div>{ex_rows}</div>
-      <div class="row"><span>Security warning bypass list</span><button class="btn" id="s-reset">Reset allowed sites</button></div>
-      <div class="row"><span>Clear browsing data (cookies, cache, history, downloads)</span><button class="btn danger" id="s-clear">Clear browsing data</button></div>
+  <header><h1>Settings</h1><div class="sub">rustchrome://settings &middot; Chrome Profile Mirror, Appearance, Startup &amp; Privacy</div></header>
+  <div class="layout">
+    <nav class="side" id="s-nav">
+      <a class="nav-item on" href="#sec-account" data-sec="sec-account">&#128100; You &amp; Chrome</a>
+      <a class="nav-item" href="#sec-appearance" data-sec="sec-appearance">&#127912; Appearance</a>
+      <a class="nav-item" href="#sec-search" data-sec="sec-search">&#128269; Search engine</a>
+      <a class="nav-item" href="#sec-startup" data-sec="sec-startup">&#9889; On startup</a>
+      <a class="nav-item" href="#permissions" data-sec="permissions">&#128737; Privacy and security</a>
+      <a class="nav-item" href="#sec-performance" data-sec="sec-performance">&#9201; Performance</a>
+      <a class="nav-item" href="#sec-downloads" data-sec="sec-downloads">&#8681; Downloads</a>
+      <a class="nav-item" href="#sec-languages" data-sec="sec-languages">&#127760; Languages</a>
+    </nav>
+    <div class="wrap">
+      {inco_note}
+      {hw_restart_note}
+      <div class="card" id="sec-account">
+        <h2>Account, Sign-In &amp; Chrome Profile Mirror (1-to-1)</h2>
+        <div class="row">
+          <span>Sign in with your Google Account (stays signed in across Google Search, YouTube, Gmail &amp; OAuth sites in this profile)</span>
+          <button class="btn pri" id="s-google-login">&#128273; Sign in to Google</button>
+        </div>
+        <div class="row"><span>Save passwords &amp; autofill forms</span><input type="checkbox" id="s-pw" {pw_checked}></div>
+        {linked_info}
+        <div class="row"><span>Auto-sync linked Chrome profile on launch (theme, colors, search, bookmarks &amp; extensions)</span><input type="checkbox" id="s-auto-sync" {auto_sync_checked}></div>
+        <div class="row">
+          <span>Link &amp; mirror a Chrome profile</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <select class="inp" style="width:210px;" id="s-chrome-prof">{prof_opts}</select>
+            <button class="btn pri" id="s-link-cur">Mirror to Current</button>
+            <button class="btn" id="s-link-new">New Linked Profile</button>
+          </div>
+        </div>
+        {sync_banner}
+      </div>
+      <div class="card" id="sec-appearance">
+        <h2>Appearance</h2>
+        <div class="row">
+          <span>Theme</span>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <div class="seg">
+              <button class="seg-btn{light_on}" data-mode="light">&#9728; Light</button>
+              <button class="seg-btn{dark_on}" data-mode="dark">&#127769; Dark</button>
+            </div>
+            <button class="btn" id="s-theme-reset">Reset to default</button>
+          </div>
+        </div>
+        <div class="row">
+          <span>Chrome color theme</span>
+          {swatches_html}
+        </div>
+        <div class="row"><span>Show home button</span><input type="checkbox" id="s-show-home" {show_home_checked}></div>
+        <div class="row"><span>Show bookmarks bar</span><input type="checkbox" id="s-bmbar" {bmbar_checked}></div>
+        <div class="row"><span>Vertical tabs (left sidebar)</span><input type="checkbox" id="s-vtabs" {vtabs_checked}></div>
+        <div class="row"><span>Home page</span><div style="display:flex;gap:6px;"><input class="inp" id="s-home" value="{home}"><button class="btn pri" id="save-home">Save</button></div></div>
+        <div class="row"><span>Page zoom</span><select class="inp" style="width:120px;" id="s-zoom">{zoom_opts}</select></div>
+        <div class="row"><span>Use hardware acceleration when available (requires restart)</span><input type="checkbox" id="s-hw" {hw_checked}></div>
+      </div>
+      <div class="card" id="sec-search">
+        <h2>Search engine</h2>
+        <div class="row"><span>Search engine used in the address bar</span><select class="inp" id="s-search-preset">{search_opts}</select></div>
+        <div class="row"><span>Search URL template (use &#123;&#125;)</span><div style="display:flex;gap:6px;"><input class="inp" id="s-search" value="{search_val}"><button class="btn pri" id="save-search">Save</button></div></div>
+      </div>
+      <div class="card" id="sec-startup">
+        <h2>On startup</h2>
+        <label class="radio-row"><input type="radio" name="startup" value="new_tab" {st_newtab_chk}><span>Open the new tab page</span></label>
+        <label class="radio-row"><input type="radio" name="startup" value="continue" {st_cont_chk}><span>Continue where you left off</span></label>
+        <label class="radio-row"><input type="radio" name="startup" value="specific" {st_spec_chk}><span>Open a specific page or set of pages</span></label>
+        <div style="padding-left:24px;display:flex;flex-direction:column;gap:8px;">
+          {startup_rows}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <input class="inp" id="startup-url-inp" placeholder="https://example.com">
+            <button class="btn pri" id="startup-add">Add a new page</button>
+          </div>
+        </div>
+      </div>
+      <div class="card" id="permissions">
+        <h2>Privacy and security</h2>
+        <div class="row"><span>Delete browsing data (cookies, cache, history, downloads)</span><button class="btn danger" id="s-clear">Delete browsing data</button></div>
+        <div class="row"><span>Block ads and trackers</span><input type="checkbox" id="s-ad" {ad_checked}></div>
+        <div class="row"><span>Send Global Privacy Control (Sec-GPC: 1)</span><input type="checkbox" id="s-gpc" {gpc_checked}></div>
+        <div class="row"><span>Strict third-party tracker &amp; Privacy Sandbox protection</span><input type="checkbox" id="s-tp" {tp_checked}></div>
+        <div class="row">
+          <div>
+            <div>Local filter lists (hosts / Adblock domains)</div>
+            <div class="muted">{total_filter_rules} active domains (built-in + custom)</div>
+          </div>
+          <button class="btn pri" id="s-filter-pick">Import filter list (.txt / hosts)</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">{filter_rows}</div>
+        <div><div class="muted" style="margin-bottom:6px;">Sites with adblock paused:</div>{ex_rows}</div>
+        <div><div class="muted" style="margin-bottom:6px;">Permissions &amp; Site Settings (Location, Camera, Microphone, Notifications, Clipboard, Motion sensors):</div><div style="display:flex;flex-direction:column;gap:8px;">{perm_rows}</div></div>
+        <div class="row"><span>Security warning bypass list</span><button class="btn" id="s-reset">Reset allowed sites</button></div>
+      </div>
+      <div class="card" id="sec-performance">
+        <h2>Performance &amp; Memory Saver</h2>
+        <div class="row">
+          <div>
+            <div>Put inactive background tabs to sleep</div>
+            <div class="muted">Releases the WebView2 Chromium renderer process to free RAM. Active, pinned, internal, and audio-playing tabs are never put to sleep.</div>
+          </div>
+          <select class="inp" style="width:160px;" id="s-sleep-timeout">{sleep_opts}</select>
+        </div>
+        <div>
+          <div class="muted" style="margin-bottom:6px;">Always keep these sites active:</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
+            <input class="inp" id="sleep-ex-inp" placeholder="mail.google.com">
+            <button class="btn pri" id="sleep-ex-add">Add</button>
+          </div>
+          {sleep_ex_rows}
+        </div>
+        <div class="row">
+          <span>Inspect per-tab WebView &amp; renderer memory</span>
+          <button class="btn" id="s-open-tasks">Task manager (Shift+Esc)</button>
+        </div>
+      </div>
+      <div class="card" id="sec-downloads">
+        <h2>Downloads</h2>
+        <div class="row">
+          <div>
+            <div>Location</div>
+            <div class="path-box" style="margin-top:4px;">{dl_loc_esc}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn pri" id="s-dl-pick">Change</button>
+            <button class="btn" id="s-dl-reset">Reset to default</button>
+          </div>
+        </div>
+        <div class="row"><span>Ask where to save each file before downloading</span><input type="checkbox" id="s-dl-ask" {ask_dl_checked}></div>
+        <div class="row"><span>Show downloads when they're done</span><input type="checkbox" id="s-dl-done" {show_dl_done_checked}></div>
+        <div class="muted">Open certain file types automatically after downloading: executable files remain guarded and require manual reveal in Downloads.</div>
+      </div>
+      <div class="card" id="sec-languages">
+        <h2>Languages</h2>
+        <div class="row">
+          <span>Preferred language <span class="muted">(requires restart)</span></span>
+          <select class="inp" id="s-lang">{lang_opts}</select>
+        </div>
+        <div class="muted">Changing the display language takes effect after restarting rust-chrome.</div>
+      </div>
     </div>
   </div>
 <script>
   const post = (o) => window.ipc.postMessage(JSON.stringify(o));
-  document.getElementById('s-theme').onchange = () => post({{ c: 'theme' }});
-  document.getElementById('s-restore').onchange = () => post({{ c: 'restore_session' }});
+  document.querySelectorAll('#s-nav .nav-item').forEach(a => {{
+    a.onclick = () => {{
+      document.querySelectorAll('#s-nav .nav-item').forEach(x => x.classList.toggle('on', x === a));
+    }};
+  }});
+  document.querySelectorAll('[data-mode]').forEach(b => {{
+    b.onclick = () => post({{ c: 'set_theme', s: b.getAttribute('data-mode') }});
+  }});
+  document.getElementById('s-theme-reset').onclick = () => post({{ c: 'set_theme_color', s: 'default' }});
+  document.querySelectorAll('[data-tc]').forEach(b => {{
+    b.onclick = () => post({{ c: 'set_theme_color', s: b.getAttribute('data-tc') }});
+  }});
+  const tcCustom = document.getElementById('tc-custom');
+  if (tcCustom) tcCustom.onchange = () => post({{ c: 'set_theme_color', s: tcCustom.value }});
+  document.getElementById('s-google-login').onclick = () => post({{ c: 'nav', u: 'https://accounts.google.com' }});
+  document.getElementById('s-pw').onchange = () => post({{ c: 'pw_autosave' }});
+  document.getElementById('s-auto-sync').onchange = () => post({{ c: 'auto_sync_chrome' }});
+  const sNow = document.getElementById('s-sync-now');
+  if (sNow) sNow.onclick = () => post({{ c: 'sync_linked_chrome' }});
+  const sUnlink = document.getElementById('s-unlink');
+  if (sUnlink) sUnlink.onclick = () => post({{ c: 'unlink_chrome_profile' }});
+  const profSel = document.getElementById('s-chrome-prof');
+  document.getElementById('s-link-cur').onclick = () => {{ if (profSel.value) post({{ c: 'link_chrome_profile', s: profSel.value, b: false }}); }};
+  document.getElementById('s-link-new').onclick = () => {{ if (profSel.value) post({{ c: 'link_chrome_profile', s: profSel.value, b: true }}); }};
+  document.getElementById('s-show-home').onchange = () => post({{ c: 'show_home_btn' }});
+  document.getElementById('s-bmbar').onchange = () => post({{ c: 'bookmarks_bar' }});
+  document.getElementById('s-vtabs').onchange = () => post({{ c: 'vertical_tabs' }});
+  document.getElementById('s-zoom').onchange = (e) => post({{ c: 'set_zoom', s: e.target.value }});
   document.getElementById('s-hw').onchange = () => post({{ c: 'hw_accel' }});
   document.getElementById('s-ad').onchange = () => post({{ c: 'adblock' }});
+  document.getElementById('s-gpc').onchange = () => post({{ c: 'toggle_gpc' }});
+  document.getElementById('s-tp').onchange = () => post({{ c: 'toggle_tp_block' }});
+  document.getElementById('s-filter-pick').onclick = () => post({{ c: 'pick_filter_list' }});
+  document.querySelectorAll('[data-rm-filter]').forEach(b => {{
+    b.onclick = () => post({{ c: 'remove_filter_list', s: b.getAttribute('data-rm-filter') }});
+  }});
+  document.getElementById('s-sleep-timeout').onchange = (e) => post({{ c: 'set_sleep_timeout', i: +e.target.value }});
+  const sleepExInp = document.getElementById('sleep-ex-inp');
+  const submitSleepEx = () => {{
+    const u = (sleepExInp.value || '').trim();
+    if (u) post({{ c: 'add_sleep_ex', u }});
+  }};
+  document.getElementById('sleep-ex-add').onclick = submitSleepEx;
+  sleepExInp.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') submitSleepEx(); }});
+  document.querySelectorAll('[data-rm-sleep]').forEach(b => {{
+    b.onclick = () => post({{ c: 'remove_sleep_ex', s: b.getAttribute('data-rm-sleep') }});
+  }});
+  document.getElementById('s-open-tasks').onclick = () => post({{ c: 'tasks' }});
   document.getElementById('save-home').onclick = () => post({{ c: 'set_home', u: document.getElementById('s-home').value }});
   const searchInp = document.getElementById('s-search');
   document.getElementById('s-search-preset').onchange = (e) => {{
@@ -602,17 +1760,53 @@ pub fn settings_html(s: &Settings, incognito: bool, env_hw_accel: bool) -> Strin
     }}
   }};
   document.getElementById('save-search').onclick = () => post({{ c: 'set_search', u: searchInp.value }});
+  document.querySelectorAll('input[name=startup]').forEach(r => {{
+    r.onchange = () => post({{ c: 'set_startup_mode', s: r.value }});
+  }});
+  const startupInp = document.getElementById('startup-url-inp');
+  const submitStartupUrl = () => {{
+    const u = (startupInp.value || '').trim();
+    if (u) post({{ c: 'add_startup_url', u }});
+  }};
+  document.getElementById('startup-add').onclick = submitStartupUrl;
+  startupInp.addEventListener('keydown', (e) => {{ if (e.key === 'Enter') submitStartupUrl(); }});
+  document.querySelectorAll('[data-rm-startup]').forEach(b => {{
+    b.onclick = () => post({{ c: 'remove_startup_url', i: +b.getAttribute('data-rm-startup') }});
+  }});
+  document.getElementById('s-dl-pick').onclick = () => post({{ c: 'pick_dl_dir' }});
+  document.getElementById('s-dl-reset').onclick = () => post({{ c: 'reset_dl_dir' }});
+  document.getElementById('s-dl-ask').onchange = () => post({{ c: 'ask_dl_location' }});
+  document.getElementById('s-dl-done').onchange = () => post({{ c: 'show_dl_done' }});
+  document.getElementById('s-lang').onchange = (e) => post({{ c: 'set_lang', s: e.target.value }});
   document.getElementById('s-reset').onclick = () => post({{ c: 'reset_warnings' }});
   document.getElementById('s-clear').onclick = () => post({{ c: 'cleardata' }});
   document.querySelectorAll('[data-unpause]').forEach(b => {{
     b.onclick = () => post({{ c: 'adblock_unpause', s: b.getAttribute('data-unpause') }});
   }});
+  document.querySelectorAll('[data-perm-kind]').forEach(sel => {{
+    sel.onchange = () => post({{
+      c: 'set_perm',
+      u: sel.getAttribute('data-perm-host'),
+      k: sel.getAttribute('data-perm-kind'),
+      s: sel.value
+    }});
+  }});
+  document.querySelectorAll('[data-perm-reset]').forEach(b => {{
+    b.onclick = () => post({{ c: 'reset_perms', u: b.getAttribute('data-perm-reset') }});
+  }});
 </script>
-</body></html>"#
+</body></html>"##
     )
 }
 
-pub fn extensions_html(entries: &[ExtensionRecord], incognito: bool, status_msg: &str) -> String {
+pub fn extensions_html(
+    entries: &[ExtensionRecord],
+    chrome_profiles: &[ChromeProfileInfo],
+    incognito: bool,
+    status_msg: &str,
+    pal: &ThemePalette,
+) -> String {
+    let vars = pal.css_vars();
     let mut cards = String::new();
     for ext in entries {
         let id = html_escape(&ext.id);
@@ -622,13 +1816,19 @@ pub fn extensions_html(entries: &[ExtensionRecord], incognito: bool, status_msg:
         let path = html_escape(&ext.path);
         let checked = if ext.enabled { "checked" } else { "" };
         let mv = ext.manifest_version;
+        let source_badge = ext
+            .source
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("<span class=\"badge src\">{}</span>", html_escape(s)))
+            .unwrap_or_default();
         let popup_btn = ext
             .popup_path
             .as_deref()
             .filter(|_| ext.enabled)
             .map(|p| {
                 let p_esc = html_escape(p);
-                format!("<button class=\"btn pri\" data-open-id=\"{id}\" data-open-page=\"{p_esc}\">Open popup</button>")
+                format!("<button class=\"btn pri\" data-open-id=\"{id}\" data-open-page=\"{p_esc}\" data-open-popup=\"1\">Open popup</button>")
             })
             .unwrap_or_default();
         let opt_btn = ext
@@ -637,15 +1837,20 @@ pub fn extensions_html(entries: &[ExtensionRecord], incognito: bool, status_msg:
             .filter(|_| ext.enabled)
             .map(|p| {
                 let p_esc = html_escape(p);
-                format!("<button class=\"btn\" data-open-id=\"{id}\" data-open-page=\"{p_esc}\">Options</button>")
+                format!("<button class=\"btn\" data-open-id=\"{id}\" data-open-page=\"{p_esc}\" data-open-popup=\"0\">Options</button>")
             })
             .unwrap_or_default();
+        let mode_badge = if ext.enabled && ext.popup_path.is_none() && ext.options_path.is_none() {
+            "<span class=\"badge\">Background / action-only</span>"
+        } else {
+            ""
+        };
         cards.push_str(&format!(
-            "<div class=\"card\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span><label class=\"tog\"><input type=\"checkbox\" data-toggle=\"{id}\" {checked}> Enabled</label></div><div class=\"desc\">{desc}</div><div class=\"meta\">ID: {id}</div><div class=\"meta\">Path: {path}</div><div class=\"acts\">{popup_btn}{opt_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
+            "<div class=\"card\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span>{source_badge}{mode_badge}<label class=\"tog\"><input type=\"checkbox\" data-toggle=\"{id}\" {checked}> Enabled</label></div><div class=\"desc\">{desc}</div><div class=\"meta\">ID: {id}</div><div class=\"meta\">Path: {path}</div><div class=\"acts\">{popup_btn}{opt_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
         ));
     }
     let empty = if entries.is_empty() {
-        "<div class=\"empty\">No Chrome extensions loaded yet. Load an unpacked extension folder containing <code>manifest.json</code>.</div>"
+        "<div class=\"empty\">No Chrome extensions loaded yet. Click <b>Sync from Chrome</b> above or load an unpacked extension folder containing <code>manifest.json</code>.</div>"
     } else {
         ""
     };
@@ -655,48 +1860,72 @@ pub fn extensions_html(entries: &[ExtensionRecord], incognito: bool, status_msg:
         let esc = html_escape(status_msg);
         format!("<div class=\"status\">{esc}</div>")
     };
+    let mut prof_opts = String::from("<option value=\"\">All Chrome Profiles</option>");
+    for p in chrome_profiles {
+        let dir_esc = html_escape(&p.dir_name);
+        let name_esc = html_escape(&p.display_name);
+        prof_opts.push_str(&format!(
+            "<option value=\"{dir_esc}\">{name_esc} ({dir_esc}) &middot; {} ext</option>",
+            p.extension_count
+        ));
+    }
     let loader_box = if incognito {
-        "<div class=\"status warn\">Extensions are disabled in Incognito sessions. Switch to a regular profile to install or manage Chrome extensions.</div>".to_string()
+        "<div class=\"status warn\">Extensions are disabled in Incognito sessions. Switch to a regular profile to sync or manage Chrome extensions.</div>".to_string()
     } else {
-        r#"<div class="loader">
+        format!(
+            r#"<div class="sync-bar">
+          <div class="sync-info"><b>Sync from Google Chrome</b><span>Import installed extensions directly from your Chrome profiles on this PC.</span></div>
+          <select id="chrome-prof">{prof_opts}</select>
+          <button class="btn pri" id="sync-chrome">Sync Chrome Extensions</button>
+        </div>
+        <div class="loader">
           <input id="ext-path" placeholder="Path to unpacked Chrome extension folder (manifest.json) or .zip package">
-          <button class="btn" id="pick">Browse folder...</button>
-          <button class="btn" id="pick-zip">Install .zip...</button>
+          <button class="btn" id="pick">Browse folder&hellip;</button>
+          <button class="btn" id="pick-zip">Install .zip&hellip;</button>
           <button class="btn pri" id="load">Load</button>
-        </div>"#.to_string()
+        </div>"#
+        )
     };
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>Extensions</title><style>
+  {vars}
   html,body {{ margin:0; min-height:100%; }}
-  body {{ background:#f8f9fa; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
-  header {{ background:#fff; padding:22px 28px 14px; border-bottom:1px solid #dadce0; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  header {{ background:var(--tb); padding:22px 28px 14px; border-bottom:1px solid var(--bord); }}
   h1 {{ margin:0 0 4px; font-size:20px; font-weight:500; }}
-  .sub {{ color:#5f6368; font-size:12px; }}
-  .wrap {{ padding:18px 28px 40px; max-width:860px; display:flex; flex-direction:column; gap:12px; }}
-  .loader {{ display:flex; gap:8px; background:#fff; border:1px solid #dadce0; border-radius:12px; padding:12px; }}
-  .loader input {{ flex:1 1 auto; height:34px; border:1px solid #dadce0; border-radius:8px; padding:0 10px; font:13px system-ui,sans-serif; }}
-  .status {{ background:#e8f0fe; color:#1967d2; padding:10px 14px; border-radius:8px; font-size:12.5px; }}
-  .status.warn {{ background:#fef7e0; color:#b06000; }}
-  .card {{ background:#fff; border:1px solid #dadce0; border-radius:12px; padding:14px 18px; display:flex; flex-direction:column; gap:6px; }}
+  .sub {{ color:var(--fg2); font-size:12px; }}
+  .wrap {{ padding:18px 28px 40px; max-width:880px; display:flex; flex-direction:column; gap:12px; }}
+  .sync-bar {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:14px 16px; }}
+  .sync-info {{ flex:1 1 240px; display:flex; flex-direction:column; gap:2px; }}
+  .sync-info span {{ color:var(--fg2); font-size:12px; }}
+  .sync-bar select {{ height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:12.5px system-ui,sans-serif; }}
+  .loader {{ display:flex; gap:8px; flex-wrap:wrap; background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:12px 16px; }}
+  .loader input {{ flex:1 1 240px; height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:13px system-ui,sans-serif; outline:none; }}
+  .loader input:focus {{ border-color:var(--accent); }}
+  .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:8px; font-size:12.5px; }}
+  .status.warn {{ background:var(--warn-bg); color:var(--warn-fg); }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:14px 18px; display:flex; flex-direction:column; gap:6px; }}
   .top {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
   .name {{ font-weight:600; font-size:15px; }}
-  .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:#f1f3f4; color:#5f6368; }}
+  .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--omni); color:var(--fg2); }}
+  .badge.src {{ background:var(--accent-soft); color:var(--accent); font-weight:500; }}
   .tog {{ margin-left:auto; display:flex; align-items:center; gap:6px; font-size:12.5px; cursor:pointer; }}
-  .desc {{ color:#3c4043; font-size:13px; }}
-  .meta {{ color:#5f6368; font-size:12px; font-family:ui-monospace,Consolas,monospace; word-break:break-all; }}
-  .acts {{ display:flex; gap:8px; margin-top:4px; }}
-  .btn {{ border:1px solid #dadce0; background:#fff; color:#202124; border-radius:16px; padding:6px 14px; font:12px system-ui,sans-serif; cursor:pointer; white-space:nowrap; }}
-  .btn:hover {{ background:#f1f3f4; }}
-  .btn.pri {{ background:#1a73e8; border-color:#1a73e8; color:#fff; }}
-  .btn.danger {{ color:#c5221f; border-color:#f28b82; }}
-  .empty {{ padding:36px; text-align:center; color:#5f6368; background:#fff; border:1px dashed #dadce0; border-radius:12px; }}
-  code {{ background:#f1f3f4; padding:2px 6px; border-radius:4px; }}
+  .tog input {{ accent-color:var(--accent); }}
+  .desc {{ color:var(--fg2); font-size:13px; }}
+  .meta {{ color:var(--fg2); font-size:12px; font-family:ui-monospace,Consolas,monospace; word-break:break-all; }}
+  .acts {{ display:flex; gap:8px; margin-top:4px; flex-wrap:wrap; }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:16px; padding:6px 14px; font:12px system-ui,sans-serif; cursor:pointer; white-space:nowrap; }}
+  .btn:hover {{ background:var(--hover); }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); font-weight:500; }}
+  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  .empty {{ padding:36px; text-align:center; color:var(--fg2); background:var(--card); border:1px dashed var(--bord); border-radius:12px; }}
+  code {{ background:var(--omni); padding:2px 6px; border-radius:4px; }}
 </style></head>
 <body>
   <header>
     <h1>Chrome Extensions</h1>
-    <div class="sub">{n} installed &middot; Unpacked Manifest V2 / V3 via Chromium WebView2</div>
+    <div class="sub">{n} installed &middot; Synced Chrome extensions + unpacked MV2/MV3 via WebView2</div>
   </header>
   <div class="wrap">
     {loader_box}
@@ -706,6 +1935,9 @@ pub fn extensions_html(entries: &[ExtensionRecord], incognito: bool, status_msg:
   </div>
 <script>
   const post = (o) => window.ipc.postMessage(JSON.stringify(o));
+  const syncBtn = document.getElementById('sync-chrome');
+  const profSel = document.getElementById('chrome-prof');
+  if (syncBtn && profSel) syncBtn.onclick = () => post({{ c: 'ext_sync_chrome', s: profSel.value }});
   const pick = document.getElementById('pick');
   if (pick) pick.onclick = () => post({{ c: 'ext_pick' }});
   const pickZip = document.getElementById('pick-zip');
@@ -723,7 +1955,7 @@ pub fn extensions_html(entries: &[ExtensionRecord], incognito: bool, status_msg:
     el.onclick = () => post({{ c: 'ext_remove', s: el.getAttribute('data-rem') }});
   }});
   document.querySelectorAll('[data-open-id]').forEach(el => {{
-    el.onclick = () => post({{ c: 'ext_open', s: el.getAttribute('data-open-id'), u: el.getAttribute('data-open-page') }});
+    el.onclick = () => post({{ c: 'ext_open', s: el.getAttribute('data-open-id'), u: el.getAttribute('data-open-page'), b: el.getAttribute('data-open-popup') === '1' }});
   }});
 </script>
 </body></html>"#,
@@ -731,31 +1963,272 @@ pub fn extensions_html(entries: &[ExtensionRecord], incognito: bool, status_msg:
     )
 }
 
-pub const HELP_HTML: &str = r#"<!doctype html>
+pub fn tasks_html(
+    tabs: &[TaskTabEntry],
+    exts: &[ExtensionRecord],
+    procs: &[(String, u32, u64)],
+    pal: &ThemePalette,
+) -> String {
+    let vars = pal.css_vars();
+    let sleeping_cnt = tabs.iter().filter(|t| t.sleeping).count();
+    let live_cnt = tabs.len().saturating_sub(sleeping_cnt);
+    let total_kb: u64 = procs.iter().map(|p| p.2).sum();
+    let total_mb = total_kb / 1024;
+    let mut tab_rows = String::new();
+    for t in tabs {
+        let title = html_escape(if t.title.is_empty() { "New Tab" } else { &t.title });
+        let url = html_escape(&t.url);
+        let status = if t.active {
+            "<span class=\"badge ok\">Active</span>"
+        } else if t.sleeping {
+            "<span class=\"badge sleep\">Sleeping (~0 MB WebView)</span>"
+        } else if t.audible {
+            "<span class=\"badge warn\">Playing audio</span>"
+        } else if t.pinned {
+            "<span class=\"badge\">Pinned</span>"
+        } else if t.loading {
+            "<span class=\"badge\">Loading&#8230;</span>"
+        } else {
+            "<span class=\"badge\">Loaded</span>"
+        };
+        let sleep_btn = if t.sleeping {
+            format!("<button class=\"btn\" data-wake=\"{}\">Wake</button>", t.id)
+        } else if !t.active
+            && !t.pinned
+            && !t.audible
+            && (t.url.starts_with("http://") || t.url.starts_with("https://"))
+        {
+            format!("<button class=\"btn\" data-sleep=\"{}\">Sleep</button>", t.id)
+        } else {
+            String::new()
+        };
+        let close_btn = if !t.pinned {
+            format!("<button class=\"btn danger\" data-end=\"{}\">End task</button>", t.id)
+        } else {
+            String::new()
+        };
+        tab_rows.push_str(&format!(
+            "<tr><td><div class=\"t\">{title}</div><div class=\"u\">{url}</div></td><td>{status}</td><td class=\"acts\"><button class=\"btn\" data-go=\"{}\">Focus</button>{sleep_btn}{close_btn}</td></tr>",
+            t.id
+        ));
+    }
+    let mut proc_rows = String::new();
+    for (name, pid, kb) in procs {
+        let mb = (*kb as f64) / 1024.0;
+        proc_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{pid}</td><td>{mb:.1} MB</td></tr>",
+            html_escape(name)
+        ));
+    }
+    if proc_rows.is_empty() {
+        proc_rows = "<tr><td colspan=\"3\" class=\"u\">Process memory snapshot loading (reload page to refresh)&hellip;</td></tr>".into();
+    }
+    let mut ext_rows = String::new();
+    for ex in exts.iter().filter(|e| e.enabled) {
+        ext_rows.push_str(&format!(
+            "<tr><td>{}</td><td class=\"u\">{}</td><td>Active</td></tr>",
+            html_escape(&ex.name),
+            html_escape(&ex.id)
+        ));
+    }
+    if ext_rows.is_empty() {
+        ext_rows = "<tr><td colspan=\"3\" class=\"u\">No enabled extensions</td></tr>".into();
+    }
+    format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Task Manager</title><style>
+  {vars}
+  html,body {{ margin:0; min-height:100%; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; padding:18px 24px; border-bottom:1px solid var(--bord); }}
+  h1 {{ margin:0 0 3px; font-size:20px; font-weight:500; }}
+  .sub {{ color:var(--fg2); font-size:12px; }}
+  .wrap {{ max-width:960px; margin:0 auto; padding:18px 24px 40px; display:flex; flex-direction:column; gap:14px; }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:12px; padding:16px 18px; }}
+  .card h2 {{ margin:0 0 10px; font-size:14px; color:var(--accent); }}
+  table {{ width:100%; border-collapse:collapse; }}
+  th,td {{ text-align:left; padding:8px 10px; border-bottom:1px solid var(--bord); vertical-align:middle; }}
+  th {{ color:var(--fg2); font-size:11.5px; text-transform:uppercase; letter-spacing:.4px; }}
+  .t {{ font-weight:500; }}
+  .u {{ color:var(--fg2); font-size:12px; word-break:break-all; }}
+  .acts {{ display:flex; gap:6px; flex-wrap:wrap; }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:14px; padding:4px 10px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn:hover {{ background:var(--hover); }}
+  .btn.danger {{ color:var(--danger); border-color:var(--danger); }}
+  .badge {{ font-size:11px; padding:2px 8px; border-radius:10px; background:var(--omni); color:var(--fg2); white-space:nowrap; }}
+  .badge.ok {{ background:var(--ok-bg); color:var(--ok-fg); }}
+  .badge.warn {{ background:var(--warn-bg); color:var(--warn-fg); }}
+  .badge.sleep {{ background:var(--accent-soft); color:var(--accent); }}
+</style></head>
+<body>
+  <header>
+    <div><h1>Task Manager</h1><div class="sub">rustchrome://tasks &middot; {live_cnt} live WebView(s) &middot; {sleeping_cnt} sleeping &middot; Total RSS ~{total_mb} MB &middot; Shift+Esc</div></div>
+    <button class="btn" id="tm-ref">Refresh</button>
+  </header>
+  <div class="wrap">
+    <div class="card">
+      <h2>Tabs &amp; WebViews</h2>
+      <table><thead><tr><th>Task</th><th>Status</th><th>Action</th></tr></thead><tbody>{tab_rows}</tbody></table>
+    </div>
+    <div class="card">
+      <h2>Processes (Rust shell + Chromium WebView2)</h2>
+      <table><thead><tr><th>Process</th><th>PID</th><th>Memory</th></tr></thead><tbody>{proc_rows}</tbody></table>
+    </div>
+    <div class="card">
+      <h2>Extensions</h2>
+      <table><thead><tr><th>Name</th><th>ID</th><th>Status</th></tr></thead><tbody>{ext_rows}</tbody></table>
+    </div>
+  </div>
+<script>
+  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
+  document.getElementById('tm-ref').onclick = () => post({{ c: 'tasks' }});
+  document.querySelectorAll('[data-go]').forEach(b => {{ b.onclick = () => post({{ c: 'activate', i: +b.getAttribute('data-go') }}); }});
+  document.querySelectorAll('[data-sleep]').forEach(b => {{ b.onclick = () => post({{ c: 'sleep_tab', i: +b.getAttribute('data-sleep') }}); }});
+  document.querySelectorAll('[data-wake]').forEach(b => {{ b.onclick = () => post({{ c: 'wake_tab', i: +b.getAttribute('data-wake') }}); }});
+  document.querySelectorAll('[data-end]').forEach(b => {{ b.onclick = () => post({{ c: 'close', i: +b.getAttribute('data-end') }}); }});
+</script>
+</body></html>"#
+    )
+}
+
+pub fn reader_html(article: Option<&ReaderArticle>, pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
+    let (title, raw_url, blocks) = match article {
+        Some(a) => (
+            if a.title.trim().is_empty() {
+                "Reading mode".to_string()
+            } else {
+                a.title.clone()
+            },
+            a.url.clone(),
+            a.blocks.clone(),
+        ),
+        None => (
+            "Reading mode".to_string(),
+            String::new(),
+            vec!["Open a web article and choose Open in reading mode from the menu or Ctrl+K Command Palette.".into()],
+        ),
+    };
+    let title_esc = html_escape(&title);
+    let url_esc = html_escape(&raw_url);
+    let mut body_html = String::new();
+    for b in &blocks {
+        let trimmed = b.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            body_html.push_str(&format!("<h2>{}</h2>\n", html_escape(h.trim())));
+        } else if let Some(q) = trimmed.strip_prefix("> ") {
+            body_html.push_str(&format!("<blockquote>{}</blockquote>\n", html_escape(q.trim())));
+        } else {
+            body_html.push_str(&format!("<p>{}</p>\n", html_escape(trimmed)));
+        }
+    }
+    let orig_btn = if !raw_url.is_empty() {
+        format!("<button class=\"btn pri\" id=\"rd-orig\" data-u=\"{url_esc}\">Open original page</button>")
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>{title_esc} - Reading mode</title><style>
+  {vars}
+  html,body {{ margin:0; min-height:100%; }}
+  body {{ background:var(--bg); color:var(--fg); font:18px/1.7 Georgia,"Times New Roman",serif; transition:background-color .15s ease,color .15s ease; }}
+  body[data-font=sans] {{ font-family:system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  body[data-tone=sepia] {{ --bg:#f4ecd8; --tb:#eee2c8; --fg:#3a2f1d; --fg2:#6d5f47; --bord:#d9cbb0; --hover:#e7dac0; }}
+  body[data-tone=night] {{ --bg:#191a1c; --tb:#222427; --fg:#e5e7eb; --fg2:#9ca3af; --bord:#34373c; --hover:#2d3035; }}
+  .toolbar {{ position:sticky; top:0; background:var(--tb); border-bottom:1px solid var(--bord); padding:10px 24px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; font:13px system-ui,sans-serif; z-index:5; }}
+  .grp {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .btn {{ border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:14px; padding:5px 12px; font:12px system-ui,sans-serif; cursor:pointer; }}
+  .btn:hover {{ background:var(--hover); }}
+  .btn.pri {{ background:var(--accent); color:var(--accent-fg); border-color:var(--accent); font-weight:500; }}
+  main {{ max-width:720px; margin:34px auto 80px; padding:0 24px; }}
+  h1 {{ font-size:30px; line-height:1.25; margin:0 0 8px; font-weight:700; }}
+  .src {{ color:var(--fg2); font:12px system-ui,sans-serif; margin-bottom:24px; word-break:break-all; }}
+  h2 {{ font-size:21px; line-height:1.35; margin:28px 0 10px; }}
+  p {{ margin:0 0 16px; }}
+  blockquote {{ margin:18px 0; padding:10px 16px; border-left:3px solid var(--accent); color:var(--fg2); background:var(--hover); border-radius:0 8px 8px 0; }}
+  @media print {{ .toolbar {{ display:none; }} main {{ margin:0; max-width:none; }} }}
+</style></head>
+<body>
+  <div class="toolbar">
+    <div class="grp">
+      <strong>Reading mode</strong>
+      <button class="btn" id="rd-smaller" title="Decrease font size">A-</button>
+      <button class="btn" id="rd-larger" title="Increase font size">A+</button>
+      <button class="btn" id="rd-font">Sans / Serif</button>
+      <button class="btn" data-tone="auto">Auto</button>
+      <button class="btn" data-tone="sepia">Sepia</button>
+      <button class="btn" data-tone="night">Night</button>
+    </div>
+    <div class="grp">
+      <button class="btn" id="rd-print">Print</button>
+      {orig_btn}
+    </div>
+  </div>
+  <main id="rd-main">
+    <h1>{title_esc}</h1>
+    <div class="src">{url_esc}</div>
+    {body_html}
+  </main>
+<script>
+  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
+  let sz = 18;
+  document.getElementById('rd-smaller').onclick = () => {{ sz = Math.max(13, sz - 2); document.body.style.fontSize = sz + 'px'; }};
+  document.getElementById('rd-larger').onclick = () => {{ sz = Math.min(28, sz + 2); document.body.style.fontSize = sz + 'px'; }};
+  document.getElementById('rd-font').onclick = () => {{ document.body.dataset.font = document.body.dataset.font === 'sans' ? 'serif' : 'sans'; }};
+  document.querySelectorAll('[data-tone]').forEach(b => {{
+    b.onclick = () => {{
+      const t = b.getAttribute('data-tone');
+      if (t === 'auto') delete document.body.dataset.tone;
+      else document.body.dataset.tone = t;
+    }};
+  }});
+  document.getElementById('rd-print').onclick = () => window.print();
+  const orig = document.getElementById('rd-orig');
+  if (orig) orig.onclick = () => post({{ c: 'nav', u: orig.getAttribute('data-u') }});
+</script>
+</body></html>"#
+    )
+}
+
+pub fn help_html(pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
+    format!(
+        r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>Help</title><style>
-  html,body{margin:0;height:100%;}
-  body{background:#fff;color:#202124;font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;padding:40px;box-sizing:border-box;}
-  h1{font-size:22px;font-weight:500;}
-  .card{border:1px solid #dadce0;border-radius:12px;padding:20px 24px;max-width:640px;margin-bottom:16px;}
-  .card h2{margin:0 0 8px;font-size:16px;font-weight:500;}
-  .card p{color:#5f6368;line-height:1.5;margin:0;}
-  code{background:#f1f3f4;padding:2px 6px;border-radius:4px;}
+  {vars}
+  html,body{{margin:0;min-height:100%;}}
+  body{{background:var(--bg);color:var(--fg);font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;padding:40px;box-sizing:border-box;}}
+  h1{{font-size:22px;font-weight:500;}}
+  .card{{background:var(--card);border:1px solid var(--bord);border-radius:12px;padding:20px 24px;max-width:640px;margin-bottom:16px;}}
+  .card h2{{margin:0 0 8px;font-size:16px;font-weight:500;color:var(--accent);}}
+  .card p{{color:var(--fg2);line-height:1.5;margin:0;}}
+  code{{background:var(--omni);padding:2px 6px;border-radius:4px;color:var(--fg);}}
 </style></head>
 <body>
   <h1>rust-chrome Help</h1>
-  <div class="card"><h2>A lightweight Chromium browser</h2><p>Shell custom Rust + engine WebView2 (Chromium). Fitur: tab, profil terpisah, incognito, bookmark, riwayat, ad-block, peringatan keamanan, print, find, mode layar penuh.</p></div>
-  <div class="card"><h2>Shortcut utama</h2><p><code>Ctrl+T</code> tab baru &middot; <code>Ctrl+W</code> tutup tab &middot; <code>Ctrl+L</code> url bar &middot; <code>Ctrl+R</code>/<code>F5</code> reload &middot; <code>Ctrl+Shift+N</code> incognito &middot; <code>Ctrl+P</code> print &middot; <code>Ctrl+F</code> cari di halaman &middot; <code>Ctrl+H</code> riwayat &middot; <code>F12</code> devtools.</p></div>
+  <div class="card"><h2>A lightweight Chromium browser</h2><p>Shell custom Rust + engine WebView2 (Chromium). Fitur: tab, profil terpisah, incognito, sync extension Chrome, kustomisasi warna &amp; dark mode, bookmark, riwayat, ad-block, peringatan keamanan, print, find, mode layar penuh.</p></div>
+  <div class="card"><h2>Shortcut utama</h2><p><code>Ctrl+T</code> tab baru &middot; <code>Ctrl+N</code> window baru &middot; <code>Ctrl+W</code> tutup tab &middot; <code>Ctrl+K</code> command palette &middot; <code>Ctrl+Shift+A</code> cari tab &middot; <code>Ctrl+Shift+B</code> bookmarks bar &middot; <code>Ctrl+D</code> bookmark tab &middot; <code>Ctrl+Shift+D</code> bookmark semua tab &middot; <code>Ctrl+Shift+O</code> bookmark manager &middot; <code>Ctrl+S</code> simpan halaman &middot; <code>Ctrl+L</code> url bar &middot; <code>Ctrl+R</code>/<code>F5</code> reload &middot; <code>Ctrl+Shift+N</code> incognito &middot; <code>Ctrl+J</code> downloads &middot; <code>Ctrl+P</code> print &middot; <code>Ctrl+F</code> cari di halaman &middot; <code>Ctrl+H</code> riwayat &middot; <code>Shift+Esc</code> task manager &middot; <code>F12</code> devtools.</p></div>
   <div class="card"><h2>Tentang keamanan</h2><p>Indikator aman/tidak-aman mengikuti model Chrome. Situs yang tampak berbahaya (lookalike/imitasi brand, TLD abusif, IP mentah) diblokir dengan interstitial <code>rustchrome://warning</code> yang terisolasi origin-nya.</p></div>
-</body></html>"#;
+</body></html>"#
+    )
+}
 
-pub const SHORTCUTS_HTML: &str = r#"<!doctype html>
+pub fn shortcuts_html(pal: &ThemePalette) -> String {
+    let vars = pal.css_vars();
+    format!(
+        r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>Keyboard shortcuts</title><style>
-  html,body{margin:0;height:100%;}
-  body{background:#fff;color:#202124;font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;padding:40px;box-sizing:border-box;}
-  h1{font-size:22px;font-weight:500;}
-  table{border-collapse:collapse;min-width:560px;}
-  td{padding:9px 16px 9px 0;border-bottom:1px solid #f1f3f4;}
-  kbd{background:#f1f3f4;border:1px solid #dadce0;border-radius:4px;padding:2px 7px;font:12px ui-monospace,Consolas,monospace;}
+  {vars}
+  html,body{{margin:0;min-height:100%;}}
+  body{{background:var(--bg);color:var(--fg);font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;padding:40px;box-sizing:border-box;}}
+  h1{{font-size:22px;font-weight:500;}}
+  table{{border-collapse:collapse;min-width:560px;}}
+  td{{padding:9px 16px 9px 0;border-bottom:1px solid var(--bord);}}
+  kbd{{background:var(--omni);color:var(--fg);border:1px solid var(--bord);border-radius:4px;padding:2px 7px;font:12px ui-monospace,Consolas,monospace;}}
 </style></head>
 <body>
   <h1>Keyboard shortcuts</h1>
@@ -763,58 +2236,479 @@ pub const SHORTCUTS_HTML: &str = r#"<!doctype html>
   <tr><td><kbd>Ctrl</kbd>+<kbd>T</kbd></td><td>New tab</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td><td>Close tab</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></td><td>Reopen closed tab</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd></td><td>Tab search</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New window</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>K</kbd></td><td>Command palette</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd></td><td>Show/hide bookmarks bar</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td><td>New Incognito session</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Next / previous tab</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>1</kbd>&#8211;<kbd>9</kbd></td><td>Switch to tab 1&#8211;8 / last tab</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>L</kbd></td><td>Focus address bar</td></tr>
-  <tr><td><kbd>Ctrl</kbd>+<kbd>R</kbd> / <kbd>F5</kbd></td><td>Reload</td></tr>
+  <tr><td><kbd>Alt</kbd>+<kbd>Enter</kbd></td><td>Open address bar URL in new tab</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>R</kbd> / <kbd>F5</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd></td><td>Reload / Hard reload</td></tr>
   <tr><td><kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Alt</kbd>+<kbd>Right</kbd></td><td>Back / Forward</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>+</kbd> / <kbd>Ctrl</kbd>+<kbd>-</kbd> / <kbd>Ctrl</kbd>+<kbd>0</kbd></td><td>Zoom in / out / reset</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>H</kbd></td><td>History</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>J</kbd></td><td>Downloads</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save page as&#8230;</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd></td><td>Bookmark this tab</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd></td><td>Bookmark all tabs&#8230;</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td><td>Open bookmark manager</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>P</kbd></td><td>Print</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find in page</td></tr>
   <tr><td><kbd>F11</kbd></td><td>Full screen</td></tr>
   <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Del</kbd></td><td>Delete browsing data</td></tr>
   <tr><td><kbd>F12</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>I</kbd></td><td>Developer tools</td></tr>
+  <tr><td><kbd>Shift</kbd>+<kbd>Esc</kbd></td><td>Task manager</td></tr>
+  <tr><td><kbd>Esc</kbd></td><td>Close open popup or find bar</td></tr>
   </table>
-</body></html>"#;
+</body></html>"#
+    )
+}
 
-pub fn start_html(incognito: bool) -> String {
-    let hint = if incognito {
-        "Incognito — history and cookies are not saved"
+const DEFAULT_NTP_SITES: &[(&str, &str)] = &[
+    ("Google", "https://www.google.com"),
+    ("YouTube", "https://www.youtube.com"),
+    ("Gmail", "https://mail.google.com"),
+    ("Wikipedia", "https://www.wikipedia.org"),
+    ("Tokopedia", "https://www.tokopedia.com"),
+    ("Shopee", "https://shopee.co.id"),
+];
+
+pub fn resolve_ntp_tiles(
+    settings: &Settings,
+    history: &[HistoryEntry],
+    max: usize,
+) -> Vec<NtpShortcut> {
+    if !settings.ntp_shortcuts.is_empty() {
+        return settings.ntp_shortcuts.iter().take(max).cloned().collect();
+    }
+    let blocked: std::collections::HashSet<String> = settings
+        .dismissed_top_sites
+        .iter()
+        .map(|s| crate::storage::normalize_top_site_host(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let sites = crate::storage::top_sites_filtered(history, &settings.dismissed_top_sites, max);
+    if sites.is_empty() {
+        DEFAULT_NTP_SITES
+            .iter()
+            .filter(|(_, u)| !blocked.contains(&crate::storage::normalize_top_site_host(u)))
+            .take(max)
+            .map(|(title, url)| NtpShortcut {
+                title: (*title).to_string(),
+                url: (*url).to_string(),
+            })
+            .collect()
     } else {
-        "Chromium engine via WebView2 &middot; Rust shell &middot; ads blocked"
+        sites
+            .into_iter()
+            .take(max)
+            .map(|s| NtpShortcut {
+                title: s.label,
+                url: s.url,
+            })
+            .collect()
+    }
+}
+
+/// Chrome NTP shortcut tiles. Incognito gets none (privacy); a fresh profile
+/// falls back to a neutral set since Chrome's own defaults are server-provided.
+fn ntp_tiles_html(settings: &Settings, sites: &[TopSite], incognito: bool) -> String {
+    if incognito {
+        return String::new();
+    }
+    let blocked: std::collections::HashSet<String> = settings
+        .dismissed_top_sites
+        .iter()
+        .map(|s| crate::storage::normalize_top_site_host(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let items: Vec<(String, String)> = if !settings.ntp_shortcuts.is_empty() {
+        settings
+            .ntp_shortcuts
+            .iter()
+            .take(9)
+            .map(|s| (s.title.clone(), s.url.clone()))
+            .collect()
+    } else if sites.is_empty() {
+        DEFAULT_NTP_SITES
+            .iter()
+            .filter(|(_, u)| !blocked.contains(&crate::storage::normalize_top_site_host(u)))
+            .map(|(l, u)| (l.to_string(), u.to_string()))
+            .collect()
+    } else {
+        sites
+            .iter()
+            .filter(|s| !blocked.contains(&crate::storage::normalize_top_site_host(&s.url)))
+            .take(9)
+            .map(|s| (s.label.clone(), s.url.clone()))
+            .collect()
     };
-    let logo = if incognito { "\u{1F575} " } else { "" };
+    let mut h = String::from("<div class=\"tiles\">");
+    for (label, url) in &items {
+        let l = html_escape(label);
+        let u = html_escape(url);
+        let letter: String = label
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_default();
+        h.push_str(&format!(
+            "<div class=\"tile\" data-tile=\"{u}\"><button class=\"tile-more\" type=\"button\" data-tile-menu=\"{u}\" data-tile-title=\"{l}\" title=\"More actions\">&#8942;</button><span class=\"tile-ic\">{}</span><span class=\"tile-l\">{l}</span></div>",
+            html_escape(&letter)
+        ));
+    }
+    if items.len() < 10 {
+        h.push_str("<div class=\"tile tile-add\" id=\"ntp-add-tile\" title=\"Add shortcut\"><span class=\"tile-ic\">+</span><span class=\"tile-l\">Add shortcut</span></div>");
+    }
+    h.push_str("</div>");
+    h
+}
+
+pub fn start_html(
+    incognito: bool,
+    settings: &Settings,
+    chrome_profiles: &[ChromeProfileInfo],
+    sites: &[TopSite],
+    pal: &ThemePalette,
+) -> String {
+    let vars = pal.css_vars();
+    let tiles_html = ntp_tiles_html(settings, sites, incognito);
+    let swatches_style = swatch_css();
+    let swatches_html = render_color_swatches(&settings.theme_color, &pal.seed_hex);
+    let light_on = if !pal.dark { " on" } else { "" };
+    let dark_on = if pal.dark { " on" } else { "" };
+    let bmbar_on = if settings.show_bookmarks_bar { " checked" } else { "" };
+    let home_on = if settings.show_home_button { " checked" } else { "" };
+    let vtabs_on = if settings.vertical_tabs { " checked" } else { "" };
+    let hint = if incognito {
+        "You\u{2019}ve gone Incognito &mdash; history and cookies are not saved".to_string()
+    } else if let Some(dir) = settings.linked_chrome_profile.as_deref() {
+        let label = chrome_profiles
+            .iter()
+            .find(|p| p.dir_name == dir)
+            .map(|p| format!("{} ({})", p.display_name, p.dir_name))
+            .unwrap_or_else(|| dir.to_string());
+        format!(
+            "Mirrored 1-to-1 with Chrome: <b>{}</b> &middot; ads blocked",
+            html_escape(&label)
+        )
+    } else {
+        "Chromium engine via WebView2 &middot; Rust shell &middot; Privacy Shield on".to_string()
+    };
+    let logo_html = if incognito {
+        "<span style=\"display:inline-flex;align-items:center;gap:12px;\"><svg width=\"42\" height=\"42\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"><path d=\"M3 11h18M7 11l1.5-5h7L17 11\"/><circle cx=\"8\" cy=\"16.5\" r=\"2.5\"/><circle cx=\"16\" cy=\"16.5\" r=\"2.5\"/><path d=\"M10.5 16.5h3\"/></svg><span>Incognito</span></span>".to_string()
+    } else {
+        "<span style=\"color:#4285F4\">r</span><span style=\"color:#EA4335\">u</span><span style=\"color:#FBBC05\">s</span><span style=\"color:#4285F4\">t</span><span style=\"color:#34A853\">-</span><span style=\"color:#EA4335\">c</span><span style=\"color:#4285F4\">h</span><span style=\"color:#34A853\">r</span><span style=\"color:#FBBC05\">o</span><span style=\"color:#EA4335\">m</span><span style=\"color:#4285F4\">e</span>".to_string()
+    };
     let title = if incognito { "Incognito" } else { "New Tab" };
+    let onboarding_card = if !incognito
+        && settings.linked_chrome_profile.is_none()
+        && !settings.chrome_onboarding_done
+        && !chrome_profiles.is_empty()
+    {
+        let mut opts = String::new();
+        for p in chrome_profiles {
+            let dir_esc = html_escape(&p.dir_name);
+            let name_esc = html_escape(&p.display_name);
+            let tag = if p.is_last_used { " \u{2605} Last used" } else { "" };
+            let sel = if p.is_last_used { " selected" } else { "" };
+            opts.push_str(&format!(
+                "<option value=\"{dir_esc}\"{sel}>{name_esc} ({dir_esc}) &middot; {} ext{tag}</option>",
+                p.extension_count
+            ));
+        }
+        format!(
+            r#"<div class="onboard" id="onboard">
+    <div class="ob-head"><b>&#128260; Bring your Chrome profile here</b><span>Mirrors theme, colors, search engine, bookmarks &amp; extensions 1-to-1 and keeps them synced.</span></div>
+    <div class="ob-row">
+      <select id="ob-prof">{opts}</select>
+      <button class="ob-btn pri" id="ob-link">Link &amp; Mirror</button>
+      <button class="ob-btn" id="ob-new">New Profile</button>
+      <button class="ob-btn ghost" id="ob-skip">Skip</button>
+    </div>
+  </div>"#
+        )
+    } else {
+        String::new()
+    };
+    let customize_btn = if incognito {
+        String::new()
+    } else {
+        r#"<div class="top-actions">
+    <a class="top-link" href="https://mail.google.com">Gmail</a>
+    <a class="top-link" href="https://www.google.com/imghp">Images</a>
+    <button class="pill-btn" id="ntp-ext">Extensions</button>
+    <button class="pill-btn pri" id="ntp-signin">Sign in</button>
+  </div>
+  <button class="cust-btn" id="cust-open"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg><span>Customize Chrome</span></button>
+  <aside class="drawer" id="drawer">
+    <div class="d-head">
+      <h3>Customize Chrome</h3>
+      <button class="d-close" id="cust-close">&times;</button>
+    </div>
+    <div class="d-sec">
+      <div class="d-lbl">Appearance</div>
+      <div class="mode-grid">
+        <button class="mode-card{light_on}" data-mode="light">Light</button>
+        <button class="mode-card{dark_on}" data-mode="dark">Dark</button>
+      </div>
+    </div>
+    <div class="d-sec">
+      <div class="d-lbl">Color theme</div>
+      {swatches_html}
+    </div>
+    <div class="d-sec">
+      <div class="d-lbl">Toolbar &amp; Tabs</div>
+      <label class="d-tog"><span>Show bookmarks bar</span><input type="checkbox" id="d-bmbar"{bmbar_on}></label>
+      <label class="d-tog"><span>Show home button</span><input type="checkbox" id="d-home"{home_on}></label>
+      <label class="d-tog"><span>Vertical tabs</span><input type="checkbox" id="d-vtabs"{vtabs_on}></label>
+    </div>
+    <div class="d-sec">
+      <div class="d-lbl">Shortcuts</div>
+      <button class="reset-btn" id="sc-restore" style="width:100%;">Restore default shortcuts</button>
+    </div>
+    <button class="reset-btn" id="tc-reset">Reset to Default Chrome</button>
+  </aside>
+  <div class="sc-pop" id="tile-menu">
+    <div class="sc-mi" id="tm-edit">Edit shortcut</div>
+    <div class="sc-mi" id="tm-remove">Remove</div>
+  </div>
+  <div class="sc-modal" id="sc-modal">
+    <div class="sc-card">
+      <h3 id="sc-modal-title">Add shortcut</h3>
+      <label class="sc-lbl">Name<input class="sc-inp" id="sc-name" placeholder="Name"></label>
+      <label class="sc-lbl">URL<input class="sc-inp" id="sc-url" placeholder="https://example.com"></label>
+      <div class="sc-acts">
+        <button class="ob-btn" id="sc-cancel">Cancel</button>
+        <button class="ob-btn pri" id="sc-done">Done</button>
+      </div>
+    </div>
+  </div>"#
+            .replace("{light_on}", light_on)
+            .replace("{dark_on}", dark_on)
+            .replace("{bmbar_on}", bmbar_on)
+            .replace("{home_on}", home_on)
+            .replace("{vtabs_on}", vtabs_on)
+            .replace("{swatches_html}", &swatches_html)
+    };
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>{title}</title><style>
+  {vars}
   html,body {{ margin:0; height:100%; }}
   body {{
     display:flex; flex-direction:column; align-items:center; justify-content:center; gap:24px;
-    background:#fff; color:#202124; font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;
+    background:var(--ntp-bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;
   }}
-  .logo {{ font:600 52px system-ui,"Segoe UI",Roboto,Arial,sans-serif; letter-spacing:-2.5px; }}
-  .logo b {{ color:#4285f4; }}
-  form {{ display:flex; gap:10px; }}
-  input {{
-    width:min(580px,72vw); height:46px; border-radius:23px; border:1px solid #dfe1e5;
-    padding:0 20px; font:15px system-ui,"Segoe UI",Roboto,Arial,sans-serif; outline:none;
+  .logo {{ font:600 58px system-ui,"Segoe UI",Roboto,Arial,sans-serif; letter-spacing:-2px; user-select:none; }}
+  .search-wrap {{
+    position:relative; width:min(580px,78vw); height:46px; border-radius:23px; border:1px solid var(--bord);
+    background:var(--card); display:flex; align-items:center; padding:0 18px; gap:12px;
+    box-shadow:0 1px 6px rgba(0,0,0,.1); transition:box-shadow .15s ease, border-color .15s ease;
   }}
-  input:focus {{ border-color:rgba(32,33,36,0); box-shadow:0 1px 8px rgba(32,33,36,.24); }}
-  .hint {{ color:#5f6368; font-size:12px; }}
+  .search-wrap:focus-within {{ border-color:var(--accent); box-shadow:0 2px 12px rgba(0,0,0,.18); }}
+  .search-wrap svg {{ color:var(--fg2); flex:0 0 auto; }}
+  #q {{
+    flex:1 1 auto; height:100%; border:0; background:transparent; color:var(--fg);
+    font:15px system-ui,"Segoe UI",Roboto,Arial,sans-serif; outline:none;
+  }}
+  #q::placeholder {{ color:var(--fg2); }}
+  .hint {{ color:var(--fg2); font-size:12px; }}
+  .tiles {{ display:grid; grid-template-columns:repeat(5,minmax(88px,1fr)); gap:10px; width:min(560px,88vw); margin-top:4px; }}
+  @media (max-width:560px) {{ .tiles {{ grid-template-columns:repeat(3,minmax(88px,1fr)); }} }}
+  .tile {{ position:relative; display:flex; flex-direction:column; align-items:center; gap:10px; padding:12px 6px; border-radius:12px; cursor:pointer; text-decoration:none; color:var(--fg); }}
+  .tile:hover {{ background:var(--hover); }}
+  .tile-more {{ position:absolute; top:4px; right:4px; width:24px; height:24px; border:0; border-radius:50%; background:transparent; color:var(--fg2); font-size:15px; line-height:1; cursor:pointer; opacity:0; display:flex; align-items:center; justify-content:center; }}
+  .tile:hover .tile-more {{ opacity:.85; }}
+  .tile-more:hover {{ background:var(--bord); color:var(--fg); opacity:1; }}
+  .tile-ic {{ width:48px; height:48px; border-radius:50%; background:var(--omni); border:1px solid var(--bord); display:flex; align-items:center; justify-content:center; font:600 19px system-ui,sans-serif; color:var(--accent); }}
+  .tile-add .tile-ic {{ font-weight:400; font-size:24px; color:var(--fg); }}
+  .tile-l {{ font-size:12px; color:var(--fg); max-width:96px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .cust-btn {{
+    position:fixed; right:18px; bottom:18px; border:1px solid var(--bord); background:var(--card);
+    color:var(--accent); border-radius:20px; padding:8px 16px; font:500 12.5px system-ui,sans-serif;
+    cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,.16); display:inline-flex; align-items:center; gap:7px;
+  }}
+  .cust-btn:hover {{ background:var(--hover); }}
+  .top-actions {{ position:fixed; top:14px; right:18px; display:flex; align-items:center; gap:14px; z-index:10; }}
+  .top-link {{ color:var(--fg); text-decoration:none; font-size:13px; }}
+  .top-link:hover {{ text-decoration:underline; }}
+  .pill-btn {{
+    border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px;
+    padding:7px 14px; font:500 12.5px system-ui,sans-serif; cursor:pointer;
+  }}
+  .pill-btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
+  .pill-btn:hover {{ opacity:.92; }}
+  .drawer {{
+    position:fixed; top:12px; right:12px; bottom:12px; width:310px; background:var(--card);
+    border:1px solid var(--bord); border-radius:16px; box-shadow:0 10px 30px rgba(0,0,0,.28);
+    padding:18px; display:none; flex-direction:column; gap:16px; z-index:20; overflow:auto;
+  }}
+  .drawer.open {{ display:flex; }}
+  .d-head {{ display:flex; align-items:center; justify-content:space-between; }}
+  .d-head h3 {{ margin:0; font-size:16px; font-weight:600; }}
+  .d-close {{ border:0; background:transparent; color:var(--fg2); font-size:20px; cursor:pointer; width:30px; height:30px; border-radius:50%; }}
+  .d-close:hover {{ background:var(--hover); color:var(--fg); }}
+  .d-lbl {{ font-size:11.5px; font-weight:600; color:var(--fg2); margin-bottom:8px; text-transform:uppercase; letter-spacing:.4px; }}
+  .d-tog {{ display:flex; align-items:center; justify-content:space-between; padding:6px 0; font-size:13px; cursor:pointer; }}
+  .d-tog input {{ accent-color:var(--accent); transform:scale(1.1); cursor:pointer; }}
+  .mode-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }}
+  .mode-card {{
+    border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:10px;
+    padding:9px; font:500 13px system-ui,sans-serif; cursor:pointer;
+  }}
+  .mode-card.on {{ background:var(--accent-soft); border-color:var(--accent); color:var(--accent); font-weight:600; }}
+  .reset-btn {{
+    margin-top:auto; border:1px solid var(--bord); background:var(--omni); color:var(--fg);
+    border-radius:18px; padding:8px 14px; font:12.5px system-ui,sans-serif; cursor:pointer;
+  }}
+  .reset-btn:hover {{ background:var(--hover); }}
+  .sc-pop {{
+    position:fixed; display:none; min-width:148px; background:var(--card); border:1px solid var(--bord);
+    border-radius:10px; box-shadow:0 6px 20px rgba(0,0,0,.24); padding:5px 0; z-index:25;
+  }}
+  .sc-pop.open {{ display:block; }}
+  .sc-mi {{ padding:7px 14px; font-size:12.5px; cursor:pointer; }}
+  .sc-mi:hover {{ background:var(--hover); }}
+  .sc-modal {{
+    position:fixed; inset:0; background:rgba(0,0,0,.42); display:none;
+    align-items:center; justify-content:center; z-index:30;
+  }}
+  .sc-modal.open {{ display:flex; }}
+  .sc-card {{
+    width:min(380px,90vw); background:var(--card); border:1px solid var(--bord); border-radius:14px;
+    padding:18px 20px; box-shadow:0 12px 32px rgba(0,0,0,.32); display:flex; flex-direction:column; gap:12px;
+  }}
+  .sc-card h3 {{ margin:0; font-size:16px; font-weight:500; }}
+  .sc-lbl {{ display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--fg2); }}
+  .sc-inp {{
+    height:34px; border:1px solid var(--bord); border-radius:8px; background:var(--omni);
+    color:var(--fg); padding:0 10px; font:13px system-ui,sans-serif; outline:none;
+  }}
+  .sc-inp:focus {{ border-color:var(--accent); }}
+  .sc-acts {{ display:flex; justify-content:flex-end; gap:8px; margin-top:4px; }}
+  .onboard {{
+    width:min(580px,82vw); background:var(--card); border:1px solid var(--bord); border-radius:16px;
+    padding:14px 16px; display:flex; flex-direction:column; gap:10px; box-shadow:0 4px 16px rgba(0,0,0,.14);
+  }}
+  .ob-head {{ display:flex; flex-direction:column; gap:3px; }}
+  .ob-head span {{ color:var(--fg2); font-size:12px; }}
+  .ob-row {{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; }}
+  .ob-row select {{ flex:1 1 210px; height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:10px; padding:0 10px; font:12.5px system-ui,sans-serif; }}
+  .ob-btn {{ border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:16px; padding:7px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; }}
+  .ob-btn:hover {{ background:var(--hover); }}
+  .ob-btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
+  .ob-btn.ghost {{ border-color:transparent; background:transparent; color:var(--fg2); }}
+  {swatches_style}
 </style></head>
 <body>
-  <div class="logo">{logo}<span>rust</span><b>-chrome</b></div>
-  <form id="f"><input id="q" autofocus spellcheck="false" autocomplete="off" placeholder="Search or type a URL"></form>
+  <div class="logo">{logo_html}</div>
+  <form id="f" class="search-wrap">
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+    <input id="q" autofocus spellcheck="false" autocomplete="off" placeholder="Search Google or type a URL">
+  </form>
+  {tiles_html}
   <div class="hint">{hint}</div>
+  {onboarding_card}
+  {customize_btn}
 <script>
+  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
   const q = document.getElementById('q');
   document.getElementById('f').addEventListener('submit', e => {{
     e.preventDefault();
-    window.ipc.postMessage(JSON.stringify({{ c: 'nav', u: q.value }}));
+    post({{ c: 'nav', u: q.value }});
   }});
+  const tileMenu = document.getElementById('tile-menu');
+  const scModal = document.getElementById('sc-modal');
+  let activeTileMenu = null;
+  let editOrigUrl = '';
+  document.querySelectorAll('[data-tile]').forEach(t => {{
+    t.onclick = (e) => {{
+      if (e.target.closest('[data-tile-menu]')) return;
+      post({{ c: 'nav', u: t.getAttribute('data-tile') }});
+    }};
+  }});
+  document.querySelectorAll('[data-tile-menu]').forEach(b => {{
+    b.onclick = (e) => {{
+      e.stopPropagation();
+      if (!tileMenu) return;
+      const r = b.getBoundingClientRect();
+      activeTileMenu = {{ url: b.getAttribute('data-tile-menu'), title: b.getAttribute('data-tile-title') || '' }};
+      tileMenu.style.left = Math.min(Math.max(8, r.left - 110), window.innerWidth - 160) + 'px';
+      tileMenu.style.top = (r.bottom + 4) + 'px';
+      tileMenu.classList.add('open');
+    }};
+  }});
+  document.addEventListener('click', (e) => {{
+    if (tileMenu && !tileMenu.contains(e.target)) tileMenu.classList.remove('open');
+  }});
+  function openShortcutModal(title, url, orig) {{
+    if (!scModal) return;
+    editOrigUrl = orig || '';
+    document.getElementById('sc-modal-title').textContent = orig ? 'Edit shortcut' : 'Add shortcut';
+    document.getElementById('sc-name').value = title || '';
+    document.getElementById('sc-url').value = url || '';
+    scModal.classList.add('open');
+    document.getElementById('sc-name').focus();
+  }}
+  const addTile = document.getElementById('ntp-add-tile');
+  if (addTile) addTile.onclick = () => openShortcutModal('', '', '');
+  const tmEdit = document.getElementById('tm-edit');
+  if (tmEdit) tmEdit.onclick = () => {{
+    if (tileMenu) tileMenu.classList.remove('open');
+    if (activeTileMenu) openShortcutModal(activeTileMenu.title, activeTileMenu.url, activeTileMenu.url);
+  }};
+  const tmRemove = document.getElementById('tm-remove');
+  if (tmRemove) tmRemove.onclick = () => {{
+    if (tileMenu) tileMenu.classList.remove('open');
+    if (activeTileMenu) post({{ c: 'ntp_remove_shortcut', u: activeTileMenu.url }});
+  }};
+  const scCancel = document.getElementById('sc-cancel');
+  if (scCancel) scCancel.onclick = () => scModal.classList.remove('open');
+  const scDone = document.getElementById('sc-done');
+  if (scDone) scDone.onclick = () => {{
+    const name = (document.getElementById('sc-name').value || '').trim();
+    const url = (document.getElementById('sc-url').value || '').trim();
+    if (!url) return;
+    scModal.classList.remove('open');
+    post({{ c: 'ntp_save_shortcut', s: editOrigUrl, name, u: url }});
+  }};
+  const drawer = document.getElementById('drawer');
+  const openBtn = document.getElementById('cust-open');
+  const closeBtn = document.getElementById('cust-close');
+  if (openBtn && drawer) openBtn.onclick = () => drawer.classList.toggle('open');
+  if (closeBtn && drawer) closeBtn.onclick = () => drawer.classList.remove('open');
+  document.querySelectorAll('[data-mode]').forEach(b => {{
+    b.onclick = () => post({{ c: 'set_theme', s: b.getAttribute('data-mode') }});
+  }});
+  document.querySelectorAll('[data-tc]').forEach(b => {{
+    b.onclick = () => post({{ c: 'set_theme_color', s: b.getAttribute('data-tc') }});
+  }});
+  const tcCustom = document.getElementById('tc-custom');
+  if (tcCustom) tcCustom.onchange = () => post({{ c: 'set_theme_color', s: tcCustom.value }});
+  const dBm = document.getElementById('d-bmbar');
+  if (dBm) dBm.onchange = () => post({{ c: 'bookmarks_bar' }});
+  const dHome = document.getElementById('d-home');
+  if (dHome) dHome.onchange = () => post({{ c: 'show_home_btn' }});
+  const dVt = document.getElementById('d-vtabs');
+  if (dVt) dVt.onchange = () => post({{ c: 'vertical_tabs' }});
+  const scRestore = document.getElementById('sc-restore');
+  if (scRestore) scRestore.onclick = () => post({{ c: 'ntp_restore_shortcuts' }});
+  const resetBtn = document.getElementById('tc-reset');
+  if (resetBtn) resetBtn.onclick = () => post({{ c: 'set_theme_color', s: 'default' }});
+  const signInBtn = document.getElementById('ntp-signin');
+  if (signInBtn) signInBtn.onclick = () => post({{ c: 'nav', u: 'https://accounts.google.com' }});
+  const extBtn = document.getElementById('ntp-ext');
+  if (extBtn) extBtn.onclick = () => post({{ c: 'extensions' }});
+  const obProf = document.getElementById('ob-prof');
+  const obLink = document.getElementById('ob-link');
+  const obNew = document.getElementById('ob-new');
+  const obSkip = document.getElementById('ob-skip');
+  if (obLink && obProf) obLink.onclick = () => post({{ c: 'link_chrome_profile', s: obProf.value, b: false }});
+  if (obNew && obProf) obNew.onclick = () => post({{ c: 'link_chrome_profile', s: obProf.value, b: true }});
+  if (obSkip) obSkip.onclick = () => post({{ c: 'skip_chrome_onboarding' }});
 </script>
 </body></html>"#,
     )
@@ -829,20 +2723,32 @@ pub const HOTKEY_JS: &str = r#"document.addEventListener('keydown', function(e){
     else if (mod && k === 't') { e.preventDefault(); send({c:'key', k:'t'}); }
     else if (mod && k === 'w') { e.preventDefault(); send({c:'key', k:'w'}); }
     else if ((mod && k === 'r') || e.key === 'F5') { e.preventDefault(); send({c:'key', k:'r'}); }
+    else if (e.ctrlKey && e.shiftKey && k === 'r') { e.preventDefault(); send({c:'reload_mode', i:1}); }
+    else if (mod && k === 's') { e.preventDefault(); send({c:'save_page'}); }
     else if (mod && k === 'p') { e.preventDefault(); send({c:'print'}); }
     else if (mod && k === 'f') { e.preventDefault(); send({c:'find'}); }
+    else if (mod && k === 'd') { e.preventDefault(); send({c:'bookmark'}); }
+    else if (e.ctrlKey && e.shiftKey && k === 'd') { e.preventDefault(); send({c:'bookmark_all'}); }
     else if (mod && k === 'h') { e.preventDefault(); send({c:'history'}); }
     else if (mod && k === 'j') { e.preventDefault(); send({c:'downloads'}); }
+    else if (e.ctrlKey && e.shiftKey && k === 'o') { e.preventDefault(); send({c:'bookmarks'}); }
     else if (e.ctrlKey && e.shiftKey && k === 't') { e.preventDefault(); send({c:'key', k:'reopen'}); }
+    else if (e.ctrlKey && e.shiftKey && k === 'a') { e.preventDefault(); send({c:'key', k:'tab_search'}); }
+    else if (mod && k === 'k') { e.preventDefault(); send({c:'key', k:'command_palette'}); }
+    else if (e.ctrlKey && e.shiftKey && k === 'b') { e.preventDefault(); send({c:'key', k:'bookmarks_bar'}); }
     else if (e.ctrlKey && e.shiftKey && k === 'n') { e.preventDefault(); send({c:'incognito'}); }
+    else if (mod && k === 'n') { e.preventDefault(); send({c:'new_window'}); }
     else if (e.ctrlKey && e.key === 'Tab') { e.preventDefault(); send({c:'key', k: e.shiftKey ? 'prev_tab' : 'next_tab'}); }
+    else if (mod && k >= '1' && k <= '9') { e.preventDefault(); send({c:'key', k:'tab_' + k}); }
     else if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); send({c:'key', k:'back'}); }
     else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); send({c:'key', k:'forward'}); }
     else if (mod && (k === '=' || k === '+')) { e.preventDefault(); send({c:'key', k:'zoom_in'}); }
     else if (mod && k === '-') { e.preventDefault(); send({c:'key', k:'zoom_out'}); }
     else if (mod && k === '0') { e.preventDefault(); send({c:'key', k:'zoom_reset'}); }
     else if (e.key === 'F11') { e.preventDefault(); send({c:'fullscreen'}); }
+    else if (e.ctrlKey && e.shiftKey && e.key === 'Delete') { e.preventDefault(); send({c:'cleardata'}); }
     else if ((e.ctrlKey && e.shiftKey && k === 'i') || e.key === 'F12') { e.preventDefault(); send({c:'key', k:'devtools'}); }
+    else if (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === 'Escape') { e.preventDefault(); send({c:'tasks'}); }
   }, true);"#;
 
 pub const HTTP_WARN_JS: &str = r#"(function(){
@@ -881,25 +2787,123 @@ pub const HTTP_WARN_JS: &str = r#"(function(){
   } else { boot(); }
 })();"#;
 
-pub const FIND_BAR_JS: &str = r#"(function(){
+pub fn find_bar_js(dark: bool, accent: &str) -> String {
+    let (bg, border, fg, fg2) = if dark {
+        ("#292a2d", "#3c4043", "#e8eaed", "#9aa0a6")
+    } else {
+        ("#ffffff", "#dadce0", "#202124", "#5f6368")
+    };
+    let clean_accent = if accent.starts_with('#')
+        && accent.len() == 7
+        && accent[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        accent
+    } else {
+        "#1a73e8"
+    };
+    format!(
+        r#"(function(){{
   var id='__rc_find';
+  var stId='__rc_find_style';
+  function clearHighlights(){{
+    try{{ if(window.CSS&&CSS.highlights){{ CSS.highlights.delete('rc-find-all'); CSS.highlights.delete('rc-find-cur'); }} }}catch(e){{}}
+    try{{ var s=window.getSelection(); if(s) s.removeAllRanges(); }}catch(e){{}}
+  }}
   var ex=document.getElementById(id);
-  if(ex){ ex.remove(); return; }
+  if(ex){{ ex.remove(); var stEl=document.getElementById(stId); if(stEl) stEl.remove(); clearHighlights(); return; }}
+  if(!document.getElementById(stId)){{
+    var st=document.createElement('style');
+    st.id=stId;
+    st.textContent='::highlight(rc-find-all){{background:rgba(255,213,79,.55);color:#000;}}::highlight(rc-find-cur){{background:#ff9632;color:#000;}}';
+    (document.head||document.documentElement).appendChild(st);
+  }}
   var d=document.createElement('div');
   d.id=id;
-  d.innerHTML='<input id="__rc_find_q" placeholder="Find in page"><span id="__rc_find_prev">&#8593;</span><span id="__rc_find_next">&#8595;</span><span id="__rc_find_close">&#10005;</span>';
-  d.style.cssText='position:fixed;top:10px;right:14px;z-index:2147483647;display:flex;gap:6px;align-items:center;background:#fff;border:1px solid #dadce0;border-radius:8px;padding:6px 8px;box-shadow:0 2px 10px rgba(0,0,0,.28);';
+  d.innerHTML='<input id="__rc_find_q" placeholder="Find in page"><span id="__rc_find_cnt"></span><span id="__rc_find_prev" title="Previous">&#8593;</span><span id="__rc_find_next" title="Next">&#8595;</span><span id="__rc_find_close" title="Close">&#10005;</span>';
+  d.style.cssText='position:fixed;top:10px;right:14px;z-index:2147483647;display:flex;gap:6px;align-items:center;background:{bg};border:1px solid {border};border-top:2px solid {clean_accent};border-radius:10px;padding:6px 10px;box-shadow:0 4px 14px rgba(0,0,0,.32);';
   document.documentElement.appendChild(d);
   var q=d.querySelector('#__rc_find_q');
-  q.style.cssText='border:0;outline:none;width:170px;background:transparent;color:#202124;font:13px system-ui,sans-serif;';
-  var step=d.querySelectorAll('span'); for(var i=0;i<step.length;i++){ step[i].style.cssText='cursor:pointer;padding:2px 6px;border-radius:4px;color:#5f6368;'; }
-  var go=function(back){ if(q.value) window.find(q.value, false, back, true); };
-  d.querySelector('#__rc_find_next').onclick=function(){go(false);};
-  d.querySelector('#__rc_find_prev').onclick=function(){go(true);};
-  d.querySelector('#__rc_find_close').onclick=function(){d.remove();};
-  q.addEventListener('keydown',function(e){ if(e.key==='Enter'){e.preventDefault(); go(e.shiftKey);} if(e.key==='Escape'){d.remove();} });
+  var cnt=d.querySelector('#__rc_find_cnt');
+  q.style.cssText='border:0;outline:none;width:165px;background:transparent;color:{fg};font:13px system-ui,sans-serif;';
+  cnt.style.cssText='color:{fg2};font:12px system-ui,sans-serif;min-width:34px;text-align:center;user-select:none;';
+  var step=d.querySelectorAll('#__rc_find_prev,#__rc_find_next,#__rc_find_close');
+  for(var i=0;i<step.length;i++){{ step[i].style.cssText='cursor:pointer;padding:2px 6px;border-radius:4px;color:{fg2};user-select:none;'; }}
+  var ranges=[]; var idx=-1;
+  function collectRanges(term){{
+    ranges=[]; idx=-1;
+    clearHighlights();
+    if(!term){{ cnt.textContent=''; return; }}
+    var low=term.toLowerCase();
+    var root=document.body||document.documentElement;
+    if(!root){{ cnt.textContent='0/0'; return; }}
+    var tw=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{{
+      acceptNode:function(n){{
+        var p=n.parentElement;
+        if(!p) return NodeFilter.FILTER_REJECT;
+        var tag=p.tagName;
+        if(tag==='SCRIPT'||tag==='STYLE'||tag==='NOSCRIPT'||tag==='TEXTAREA'||p.closest('#__rc_find')) return NodeFilter.FILTER_REJECT;
+        var cs=getComputedStyle(p);
+        if(cs&&(cs.display==='none'||cs.visibility==='hidden')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }}
+    }});
+    var node;
+    while((node=tw.nextNode()) && ranges.length<2000){{
+      var text=(node.nodeValue||'').toLowerCase();
+      var from=0;
+      while(from<=text.length-low.length){{
+        var pos=text.indexOf(low,from);
+        if(pos<0) break;
+        var r=document.createRange();
+        r.setStart(node,pos);
+        r.setEnd(node,pos+low.length);
+        ranges.push(r);
+        from=pos+low.length;
+        if(ranges.length>=2000) break;
+      }}
+    }}
+    if(ranges.length>0){{
+      idx=0;
+      paintCurrent(false);
+    }} else {{
+      cnt.textContent='0/0';
+    }}
+  }}
+  function paintCurrent(back){{
+    if(!ranges.length){{ cnt.textContent=q.value?'0/0':''; clearHighlights(); return; }}
+    cnt.textContent=(idx+1)+'/'+ranges.length;
+    var r=ranges[idx];
+    if(window.CSS&&CSS.highlights){{
+      try{{
+        CSS.highlights.set('rc-find-all',new Highlight(...ranges));
+        CSS.highlights.set('rc-find-cur',new Highlight(r));
+      }}catch(e){{}}
+    }} else if(q.value){{
+      window.find(q.value,false,!!back,true);
+    }}
+    try{{
+      var s=window.getSelection();
+      if(s){{ s.removeAllRanges(); s.addRange(r); }}
+      var el=r.startContainer.nodeType===3?r.startContainer.parentElement:r.startContainer;
+      if(el&&el.scrollIntoView) el.scrollIntoView({{block:'center',inline:'nearest',behavior:'smooth'}});
+    }}catch(e){{}}
+  }}
+  function go(back){{
+    if(!q.value){{ cnt.textContent=''; clearHighlights(); return; }}
+    if(!ranges.length){{ collectRanges(q.value); return; }}
+    idx=back?(idx-1+ranges.length)%ranges.length:(idx+1)%ranges.length;
+    paintCurrent(back);
+  }}
+  function closeFind(){{ d.remove(); var stEl=document.getElementById(stId); if(stEl) stEl.remove(); clearHighlights(); }}
+  q.addEventListener('input',function(){{ collectRanges(q.value); }});
+  d.querySelector('#__rc_find_next').onclick=function(){{go(false);}};
+  d.querySelector('#__rc_find_prev').onclick=function(){{go(true);}};
+  d.querySelector('#__rc_find_close').onclick=closeFind;
+  q.addEventListener('keydown',function(e){{ if(e.key==='Enter'){{e.preventDefault(); go(e.shiftKey);}} if(e.key==='Escape'){{e.preventDefault(); closeFind();}} }});
   q.focus(); q.select();
-})();"#;
+}})();"#
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -929,19 +2933,22 @@ mod tests {
 
     #[test]
     fn warning_html_escapes_xss_payloads() {
+        let pal = compute_palette("dark", "teal", false);
         let t = Threat {
             fake: true,
             reason: "bad <img src=x onerror=alert(1)>".into(),
             suggested: Some("https://google.com".into()),
         };
-        let html = warning_html("https://evil.com/<script>alert(1)</script>", &t, "tok1");
+        let html = warning_html("https://evil.com/<script>alert(1)</script>", &t, "tok1", &pal);
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<img src=x"));
+        assert!(html.contains("color-scheme:dark"));
     }
 
     #[test]
     fn downloads_html_escapes_and_guards_executables() {
+        let pal = compute_palette("light", "default", false);
         let items = vec![
             DownloadEntry {
                 id: 1,
@@ -950,6 +2957,11 @@ mod tests {
                 path: "C:\\Downloads\\evil.exe".into(),
                 status: DownloadStatus::Completed,
                 dangerous: true,
+                danger_kept: false,
+                bytes_received: 512,
+                total_bytes: 512,
+                paused: false,
+                speed_bps: 0,
             },
             DownloadEntry {
                 id: 2,
@@ -958,18 +2970,51 @@ mod tests {
                 path: "C:\\Downloads\\doc.pdf".into(),
                 status: DownloadStatus::Completed,
                 dangerous: false,
+                danger_kept: false,
+                bytes_received: 1024,
+                total_bytes: 1024,
+                paused: false,
+                speed_bps: 0,
             },
         ];
-        let html = downloads_html(&items);
+        let html = downloads_html(&items, &pal);
         assert!(!html.contains("<evil>.exe"));
         assert!(html.contains("&lt;evil&gt;.exe"));
         assert!(!html.contains(r#"data-open="1""#));
         assert!(html.contains(r#"data-rev="1""#));
         assert!(html.contains(r#"data-open="2""#));
+        assert!(html.contains("window.updateDownloads"));
+    }
+
+    #[test]
+    fn downloads_page_uses_chrome_copy() {
+        let pal = compute_palette("light", "default", false);
+        let html = downloads_html(&[], &pal);
+        assert!(html.contains("Files you download appear here"));
+        assert!(html.contains("Search download history"));
+        assert!(html.contains("Clear all"));
+        let items = vec![DownloadEntry {
+            id: 7,
+            url: "https://example.com/a.zip".into(),
+            filename: "a.zip".into(),
+            path: "C:\\Downloads\\a.zip".into(),
+            status: DownloadStatus::Completed,
+            dangerous: false,
+            danger_kept: false,
+            bytes_received: 10,
+            total_bytes: 10,
+            paused: false,
+            speed_bps: 0,
+        }];
+        let html = downloads_html(&items, &pal);
+        assert!(html.contains(">Show in folder<"));
+        assert!(html.contains(">Open<"));
+        assert!(!html.contains(">Folder<"));
     }
 
     #[test]
     fn extensions_and_settings_html_escape_fields() {
+        let pal = compute_palette("dark", "purple", false);
         let exts = vec![ExtensionRecord {
             id: "ext1".into(),
             name: "<script>Ext</script>".into(),
@@ -980,19 +3025,82 @@ mod tests {
             popup_path: Some("popup.html".into()),
             options_path: Some("options.html".into()),
             enabled: true,
+            source: Some("Chrome (<Work>)".into()),
+            chrome_id: None,
         }];
-        let html = extensions_html(&exts, false, "Loaded <ok>");
+        let profs = vec![ChromeProfileInfo {
+            dir_name: "Profile 1".into(),
+            display_name: "<User>".into(),
+            extension_count: 3,
+            is_last_used: true,
+        }];
+        let html = extensions_html(&exts, &profs, false, "Loaded <ok>", &pal);
         assert!(!html.contains("<script>Ext</script>"));
         assert!(html.contains("&lt;script&gt;Ext&lt;/script&gt;"));
+        assert!(html.contains("Chrome (&lt;Work&gt;)"));
+        assert!(html.contains("&lt;User&gt; (Profile 1)"));
         assert!(html.contains(r#"data-open-page="popup.html""#));
         assert!(html.contains(r#"data-open-page="options.html""#));
         assert!(html.contains("Loaded &lt;ok&gt;"));
+        assert!(html.contains("color-scheme:dark"));
 
-        let s_html = settings_html(&Settings::default(), false, true);
+        let s_html = settings_html(&Settings::default(), false, true, &profs, "Synced <ok>", &pal);
         assert!(s_html.contains("rustchrome://settings"));
         assert!(s_html.contains("s-search-preset"));
         assert!(s_html.contains("s-hw"));
+        assert!(s_html.contains("s-pw"));
+        assert!(s_html.contains("s-auto-sync"));
+        assert!(s_html.contains("Synced &lt;ok&gt;"));
+        assert!(s_html.contains("tc-custom"));
         assert!(!s_html.contains("Restart rust-chrome"));
+
+        let mut perm_settings = Settings::default();
+        perm_settings.permissions.insert(
+            "meet.example".into(),
+            crate::storage::SitePermissions {
+                camera: crate::storage::PermissionState::Allow,
+                microphone: crate::storage::PermissionState::Block,
+                ..Default::default()
+            },
+        );
+        let p_html = settings_html(&perm_settings, false, true, &profs, "", &pal);
+        assert!(p_html.contains("Permissions &amp; Site Settings"));
+        assert!(p_html.contains("meet.example"));
+        assert!(p_html.contains("Reset permissions"));
+        assert!(p_html.contains("Ask (default)"));
+        assert!(p_html.contains("On startup"));
+        assert!(p_html.contains("Open the new tab page"));
+        assert!(p_html.contains("Continue where you left off"));
+        assert!(p_html.contains("Open a specific page or set of pages"));
+        assert!(p_html.contains("Show home button"));
+        assert!(p_html.contains("Page zoom"));
+        assert!(p_html.contains("Yahoo"));
+        assert!(p_html.contains("Ask where to save each file before downloading"));
+        assert!(p_html.contains("Show downloads when they're done"));
+        assert!(p_html.contains("Languages"));
+        assert!(p_html.contains("Send Global Privacy Control (Sec-GPC: 1)"));
+        assert!(p_html.contains("Import filter list (.txt / hosts)"));
+        assert!(p_html.contains("Memory Saver"));
+        assert!(p_html.contains("Always keep these sites active"));
+
+        let tm = tasks_html(
+            &[TaskTabEntry {
+                id: 1,
+                title: "Sleeping Site".into(),
+                url: "https://example.org/".into(),
+                active: false,
+                pinned: false,
+                audible: false,
+                loading: false,
+                sleeping: true,
+            }],
+            &[],
+            &[("rust-chrome.exe".into(), 100, 12_288)],
+            &pal,
+        );
+        assert!(tm.contains("Task Manager"));
+        assert!(tm.contains("Sleeping (~0 MB WebView)"));
+        assert!(tm.contains("Wake"));
 
         let s_restart = settings_html(
             &Settings {
@@ -1001,13 +3109,188 @@ mod tests {
             },
             false,
             true,
+            &profs,
+            "",
+            &pal,
         );
         assert!(s_restart.contains("Restart rust-chrome"));
 
-        let err = error_html("https://bad.</script><script>alert(1)</script>.test/", "ERR_NAME_NOT_RESOLVED");
+        let ntp = start_html(
+            false,
+            &Settings {
+                theme_color: "purple".into(),
+                ..Settings::default()
+            },
+            &profs,
+            &[],
+            &pal,
+        );
+        assert!(ntp.contains("Customize Chrome"));
+        assert!(ntp.contains("Bring your Chrome profile here"));
+        assert!(ntp.contains("color-scheme:dark"));
+        assert!(ntp.contains("data-tile=\"https://www.google.com\""), "default NTP tiles render on a fresh profile");
+        assert!(ntp.contains("Gmail"));
+        assert!(ntp.contains("Images"));
+        assert!(ntp.contains("Add shortcut"));
+        assert!(ntp.contains("Restore default shortcuts"));
+
+        let err = error_html(
+            "https://bad.</script><script>alert(1)</script>.test/",
+            "DNS error: host name could not be resolved (ERR_NAME_NOT_RESOLVED)",
+            &pal,
+        );
         assert!(!err.contains("</script><script>"));
         assert!(!err.contains("<script>alert(1)</script>"));
         assert!(err.contains("&lt;/script&gt;"));
         assert!(err.contains("ERR_NAME_NOT_RESOLVED"));
+        assert!(err.contains("can\u{2019}t be reached"));
+        assert!(err.contains("Details"));
+        assert!(err.contains("typo in"));
+    }
+
+    #[test]
+    fn error_copy_classifies_chrome_net_errors() {
+        let check = |url: &str, reason: &str, title: &str| {
+            let c = error_copy(url, reason);
+            assert_eq!(c.title, title, "reason: {reason}");
+        };
+        check(
+            "https://asdf.invalid/",
+            "Connection timed out (ERR_CONNECTION_TIMED_OUT)",
+            "This site can\u{2019}t be reached",
+        );
+        check(
+            "https://x.example/",
+            "Connection refused or cannot connect (ERR_CONNECTION_REFUSED)",
+            "This site can\u{2019}t be reached",
+        );
+        check(
+            "https://x.example/",
+            "No internet / network disconnected (ERR_INTERNET_DISCONNECTED)",
+            "No internet connection",
+        );
+        check(
+            "https://x.example/",
+            "Invalid HTTP response from server (ERR_INVALID_RESPONSE)",
+            "This page isn\u{2019}t working",
+        );
+        let crash = error_copy("https://x.example/", "Renderer process crashed (ERR_PROCESS_FAILED: 2)");
+        assert_eq!(crash.title, "Aw, Snap!");
+        assert!(crash.message.contains("Something went wrong"));
+        assert!(crash.code.starts_with("ERR_PROCESS_FAILED"));
+        let cert = error_copy(
+            "https://phishing.test/",
+            "Your connection is not private: invalid or expired SSL certificate",
+        );
+        assert_eq!(cert.title, "Your connection is not private");
+        assert!(cert.message.contains("steal your information"));
+        assert!(cert.code.is_empty(), "cert reason string carries no ERR_ code");
+        assert!(!cert.message.contains("<script>"));
+    }
+
+    #[test]
+    fn history_and_bookmarks_pages_render_chrome_manager_controls() {
+        let pal = compute_palette("light", "default", false);
+        let now = crate::storage::unix_now_secs();
+        let hist = vec![
+            crate::storage::HistoryEntry {
+                title: "Yesterday Item".into(),
+                url: "https://example.org/y".into(),
+                visited_at: now.saturating_sub(86_400),
+            },
+            crate::storage::HistoryEntry {
+                title: "<script>Today</script>".into(),
+                url: "https://example.com/today".into(),
+                visited_at: now.saturating_sub(60),
+            },
+        ];
+        let h_html = history_html(&hist, &pal);
+        assert!(h_html.contains("Search history"));
+        assert!(h_html.contains("Delete browsing data"));
+        assert!(h_html.contains("Newest first"));
+        assert!(h_html.contains("Oldest first"));
+        assert!(h_html.contains("Today"));
+        assert!(h_html.contains("Yesterday"));
+        assert!(h_html.contains("Previous"));
+        assert!(h_html.contains("Next"));
+        assert!(!h_html.contains("<script>Today</script>"));
+        assert!(h_html.contains("&lt;script&gt;Today&lt;/script&gt;"));
+
+        let bms = vec![crate::storage::Bookmark {
+            title: "Docs".into(),
+            url: "https://docs.rs/".into(),
+            folder: "Rust".into(),
+        }];
+        let b_html = bookmarks_html(&bms, &["EmptyFolder".into()], &pal);
+        assert!(b_html.contains("Bookmark manager"));
+        assert!(b_html.contains("Search bookmarks"));
+        assert!(b_html.contains("Add folder"));
+        assert!(b_html.contains("Sort by name"));
+        assert!(b_html.contains("Import bookmarks"));
+        assert!(b_html.contains("EmptyFolder"));
+        assert!(b_html.contains("Rust"));
+        assert!(b_html.contains("Rename"));
+        assert!(b_html.contains("Delete"));
+        assert!(b_html.contains("data-edit-url="));
+        assert!(b_html.contains("rc_bm_folder"));
+        assert!(b_html.contains("bm-export-html"));
+        assert!(b_html.contains("bm-import-html"));
+        let r_html = reader_html(
+            Some(&ReaderArticle {
+                title: "<Article>".into(),
+                url: "https://example.com/post".into(),
+                blocks: vec!["## Sub <h>".into(), "> Quote".into(), "Body & text".into()],
+            }),
+            &pal,
+        );
+        assert!(!r_html.contains("<Article>"));
+        assert!(r_html.contains("&lt;Article&gt;"));
+        assert!(r_html.contains("<h2>Sub &lt;h&gt;</h2>"));
+        assert!(r_html.contains("<blockquote>Quote</blockquote>"));
+    }
+
+    #[test]
+    fn shortcuts_and_help_pages_cover_all_registered_hotkeys() {
+        let pal = compute_palette("light", "default", false);
+        let sc = shortcuts_html(&pal);
+        for k in [
+            ">T<",
+            ">W<",
+            ">A<",
+            ">K<",
+            ">B<",
+            ">N<",
+            ">Tab<",
+            ">1<",
+            ">9<",
+            ">L<",
+            ">Enter<",
+            ">R<",
+            ">F5<",
+            ">Left<",
+            ">Right<",
+            ">H<",
+            ">J<",
+            ">S<",
+            ">D<",
+            ">O<",
+            ">P<",
+            ">F<",
+            ">F11<",
+            ">Del<",
+            ">F12<",
+            ">I<",
+            ">Esc<",
+        ] {
+            assert!(sc.contains(k), "shortcuts_html missing hotkey badge {k}");
+        }
+        let help = help_html(&pal);
+        assert!(help.contains("Ctrl+Shift+A"));
+        assert!(help.contains("Ctrl+Shift+D"));
+        assert!(help.contains("Ctrl+S"));
+        assert!(help.contains("Ctrl+J"));
+        let find = find_bar_js(true, "#1a73e8");
+        assert!(find.contains("__rc_find_cnt"));
+        assert!(find.contains("rc-find-cur"));
     }
 }
