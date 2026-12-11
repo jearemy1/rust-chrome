@@ -4323,6 +4323,9 @@ pub fn side_panel_html() -> String {
     border-radius:8px; cursor:pointer; transition:background-color .1s ease;
   }
   .sp-row:hover { background:var(--hover); }
+  .sp-ic { width:20px; height:20px; border-radius:5px; background:var(--tb); display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; overflow:hidden; }
+  .sp-fav { width:14px; height:14px; border-radius:2px; object-fit:contain; display:block; }
+  .sp-fav-ch { width:20px; height:20px; border-radius:5px; background:var(--accent-soft); color:var(--accent); font:600 10px/1 system-ui,sans-serif; display:inline-flex; align-items:center; justify-content:center; }
   .sp-meta { flex:1 1 auto; min-width:0; }
   .sp-title { font-size:12.5px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .sp-sub { font-size:11px; color:var(--fg2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -4357,6 +4360,14 @@ pub fn side_panel_html() -> String {
   }
   function hostOf(u) {
     try { return new URL(u).host || u; } catch (_) { return u || ''; }
+  }
+  function siteIconHtml(u, title) {
+    const h = hostOf(u);
+    const ch = esc(((h || title || 'W').trim()[0] || 'W').toUpperCase());
+    if (u && (u.startsWith('http://') || u.startsWith('https://')) && h) {
+      return '<span class="sp-ic"><img class="sp-fav" src="https://www.google.com/s2/favicons?domain=' + encodeURIComponent(h) + '&sz=32" alt="" referrerpolicy="no-referrer" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'inline-flex\';"><span class="sp-fav-ch" style="display:none">' + ch + '</span></span>';
+    }
+    return '<span class="sp-ic"><span class="sp-fav-ch">' + ch + '</span></span>';
   }
   function applyPalette(st) {
     const dark = (st && st.theme === 'dark') || (st && st.palette && st.palette.dark);
@@ -4416,6 +4427,7 @@ pub fn side_panel_html() -> String {
       const unread = rl.filter(x => !x.read);
       const read = rl.filter(x => x.read);
       const rowHtml = (it) => '<div class="sp-row" data-sp-url="' + esc(it.url) + '" title="' + esc(it.url) + '">'
+        + siteIconHtml(it.url, it.title)
         + '<div class="sp-meta"><div class="sp-title">' + esc(it.title || it.url) + '</div><div class="sp-sub">' + esc(hostOf(it.url)) + '</div></div>'
         + '<div class="sp-acts">'
         + '  <button class="sp-act" data-rl-read="' + esc(it.url) + '" data-next="' + (it.read ? '0' : '1') + '" title="' + (it.read ? 'Mark as unread' : 'Mark as read') + '">' + (it.read ? '&#8634;' : '&#10003;') + '</button>'
@@ -4472,6 +4484,7 @@ pub fn side_panel_html() -> String {
       h += '<div class="sp-sec">Bookmarks (' + bms.length + ')</div>';
       bms.slice(0, 120).forEach(b => {
         h += '<div class="sp-row" data-sp-url="' + esc(b.url) + '" title="' + esc(b.url) + '">'
+          + siteIconHtml(b.url, b.title)
           + '<div class="sp-meta"><div class="sp-title">' + esc(b.title || b.url) + '</div>'
           + '<div class="sp-sub">' + esc((b.folder ? b.folder + ' \u00b7 ' : '') + hostOf(b.url)) + '</div></div></div>';
       });
@@ -4496,6 +4509,7 @@ pub fn side_panel_html() -> String {
     }
     body.innerHTML = list.map(it =>
       '<div class="sp-row" data-sp-url="' + esc(it.url) + '" title="' + esc(it.url) + '">'
+      + siteIconHtml(it.url, it.title)
       + '<div class="sp-meta"><div class="sp-title">' + esc(it.title || it.url) + '</div><div class="sp-sub">' + esc(hostOf(it.url)) + '</div></div></div>'
     ).join('');
     bindNavRows(body);

@@ -505,6 +505,36 @@ pub fn warning_html(url: &str, t: &Threat, token: &str, pal: &ThemePalette) -> S
     )
 }
 
+fn site_favicon_html(url: &str, title: &str) -> String {
+    let host = host_of(url);
+    let letter: String = if !host.is_empty() {
+        host.chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_else(|| "W".to_string())
+    } else {
+        title
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().collect())
+            .unwrap_or_else(|| "R".to_string())
+    };
+    let letter_esc = html_escape(&letter);
+    let low = url.trim().to_ascii_lowercase();
+    if !host.is_empty() && (low.starts_with("http://") || low.starts_with("https://")) {
+        let fav_url = format!(
+            "https://www.google.com/s2/favicons?domain={}&sz=32",
+            html_escape(&host)
+        );
+        format!(
+            "<img class=\"h-fav\" src=\"{fav_url}\" alt=\"\" referrerpolicy=\"no-referrer\" onerror=\"this.style.display='none';this.nextElementSibling.style.display='inline-flex';\"><span class=\"h-fav-ch\" style=\"display:none\">{letter_esc}</span>"
+        )
+    } else {
+        format!("<span class=\"h-fav-ch\">{letter_esc}</span>")
+    }
+}
+
 pub fn history_html(
     entries: &[HistoryEntry],
     closed_tabs: &[SessionTab],
@@ -518,6 +548,7 @@ pub fn history_html(
     let mut grp_keys: Vec<(String, u8)> = Vec::new();
     let mut grp_rows: Vec<String> = Vec::new();
     let mut grp_counts: Vec<usize> = Vec::new();
+    let mut grp_urls: Vec<std::collections::HashSet<String>> = Vec::new();
     for (idx, e) in entries.iter().enumerate().rev() {
         let day = crate::storage::history_day_bucket(e.visited_at, now);
         let title_raw = if e.title.trim().is_empty() {
@@ -541,10 +572,11 @@ pub fn history_html(
         } else {
             String::new()
         };
+        let fav_html = site_favicon_html(&e.url, title_raw);
         let row_html = format!(
             "<div class=\"row\" data-idx=\"{idx}\" data-ts=\"{ts}\" data-day=\"{day_esc}\" data-u=\"{url}\" data-q=\"{title} {url}\">\
              <span class=\"tm\" data-ts=\"{ts}\">{time_str}</span>\
-             <span class=\"h-ic\">{SVG_GLOBE}</span>\
+             <span class=\"h-ic\">{fav_html}</span>\
              <span class=\"grow\"><div class=\"t-line\"><span class=\"t\">{title}</span>{grp_badge}</div><div class=\"u\">{url}</div></span>\
              <button class=\"btn act-del\" data-hdel=\"{idx}\" title=\"Delete\">Delete</button>\
              </div>",
@@ -568,10 +600,12 @@ pub fn history_html(
                     grp_keys.push(key);
                     grp_rows.push(String::new());
                     grp_counts.push(0);
+                    grp_urls.push(std::collections::HashSet::new());
                     grp_keys.len() - 1
                 }
             };
             grp_counts[gpos] += 1;
+            grp_urls[gpos].insert(e.url.clone());
             grp_rows[gpos].push_str(&row_html);
         }
     }
@@ -588,15 +622,24 @@ pub fn history_html(
         ));
     }
     let mut group_sections = String::new();
-    for ((gname, gcolor), (rows, cnt)) in grp_keys.iter().zip(grp_rows.iter().zip(grp_counts.iter())) {
+    let multi_groups = grp_keys.len() > 1;
+    for (gidx, (((gname, gcolor), (rows, cnt)), sites)) in grp_keys
+        .iter()
+        .zip(grp_rows.iter().zip(grp_counts.iter()))
+        .zip(grp_urls.iter())
+        .enumerate()
+    {
         let (_, hex) = TAB_GROUP_COLORS[*gcolor as usize % TAB_GROUP_COLORS.len()];
         let raw_label = if gname.trim().is_empty() { "Unnamed group" } else { gname.as_str() };
         let label = html_escape(raw_label);
         let gname_attr = html_escape(gname);
+        let site_cnt = sites.len();
+        let collapsed_cls = if multi_groups && gidx >= 2 { " collapsed" } else { "" };
+        let chev = if multi_groups && gidx >= 2 { "&#9656;" } else { "&#9662;" };
         group_sections.push_str(&format!(
-            "<section class=\"day-grp h-grp-card\" data-gname=\"{label}\">\
-             <div class=\"day-head\">\
-               <div class=\"g-head-title\"><span class=\"g-dot lg\" style=\"background:{hex}\"></span><h2>{label}</h2><span class=\"sub\">{cnt} visits</span></div>\
+            "<section class=\"day-grp h-grp-card{collapsed_cls}\" data-gname=\"{label}\">\
+             <div class=\"day-head h-grp-head\">\
+               <button class=\"g-tog\" type=\"button\" data-grp-toggle title=\"Collapse or expand group\"><span class=\"g-chev\">{chev}</span><span class=\"g-dot lg\" style=\"background:{hex}\"></span><h2>{label}</h2><span class=\"sub\">{site_cnt} sites &middot; {cnt} visits</span></button>\
                <button class=\"btn pri\" data-open-hist-grp=\"{gname_attr}\" data-open-hist-col=\"{gcolor}\">Open group</button>\
              </div>\
              <div class=\"day-list\">{rows}</div></section>"
@@ -638,9 +681,10 @@ pub fn history_html(
         } else {
             String::new()
         };
+        let ct_fav = site_favicon_html(&ct.url, if ct.title.trim().is_empty() { &ct.url } else { &ct.title });
         recent_html.push_str(&format!(
             "<div class=\"rc-row\" data-rc-q=\"{t_esc} {u_esc}\">\
-               <span class=\"h-ic\">{SVG_GLOBE}</span>\
+               <span class=\"h-ic\">{ct_fav}</span>\
                <span class=\"grow\"><div class=\"t-line\"><span class=\"t\">{t_esc}</span>{grp_pill}</div><div class=\"u\">{u_esc}</div></span>\
                <button class=\"btn\" data-rc-tab=\"{ui_idx}\">Restore</button>\
              </div>"
@@ -658,6 +702,19 @@ pub fn history_html(
     };
     let empty_cls = if entries.is_empty() { "" } else { " hidden" };
     let grp_empty_cls = if group_sections.is_empty() { "" } else { " hidden" };
+    let grp_tab_lbl = if grp_keys.is_empty() {
+        "By group".to_string()
+    } else {
+        format!("By group ({})", grp_keys.len())
+    };
+    let grp_bar_html = if grp_keys.len() > 1 {
+        format!(
+            "<div class=\"grp-bar\"><span class=\"sub\">{} tab groups in history</span><button class=\"btn\" id=\"h-grp-toggle-all\" type=\"button\">Expand all</button></div>",
+            grp_keys.len()
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>History</title><style>
@@ -696,7 +753,14 @@ pub fn history_html(
   .row:last-child, .rc-row:last-child {{ border-bottom:0; }}
   .row:hover, .rc-row:hover {{ background:var(--hover); }}
   .tm {{ color:var(--fg2); font-size:12px; font-variant-numeric:tabular-nums; width:42px; flex:0 0 auto; }}
-  .h-ic {{ width:26px; height:26px; border-radius:7px; background:var(--omni); color:var(--fg2); display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; }}
+  .h-ic {{ width:26px; height:26px; border-radius:7px; background:var(--omni); color:var(--fg2); display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; overflow:hidden; }}
+  .h-fav {{ width:16px; height:16px; border-radius:3px; object-fit:contain; display:block; }}
+  .h-fav-ch {{ width:26px; height:26px; border-radius:7px; background:var(--accent-soft); color:var(--accent); font:600 11px/1 system-ui,sans-serif; display:inline-flex; align-items:center; justify-content:center; }}
+  .g-tog {{ border:0; background:transparent; color:inherit; font:inherit; display:flex; align-items:center; gap:9px; padding:0; cursor:pointer; text-align:left; }}
+  .g-chev {{ width:14px; color:var(--fg2); font-size:12px; text-align:center; }}
+  .h-grp-card.collapsed .day-list {{ display:none; }}
+  .h-grp-card.collapsed .day-head {{ border-bottom:0; }}
+  .grp-bar {{ display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; padding:0 2px; }}
   .grow {{ flex:1 1 auto; overflow:hidden; }}
   .t {{ white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:500; }}
   .u {{ color:var(--fg2); font-size:12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; margin-top:1px; }}
@@ -713,7 +777,7 @@ pub fn history_html(
     <div class="tools">
       <div class="seg" role="tablist">
         <button class="seg-btn on" id="h-tab-date">By date</button>
-        <button class="seg-btn" id="h-tab-group">By group</button>
+        <button class="seg-btn" id="h-tab-group">{grp_tab_lbl}</button>
       </div>
       <div class="search-box">{SVG_SEARCH}<input class="search" id="h-search" placeholder="Search history"></div>
       <select class="btn" id="h-sort">
@@ -736,6 +800,7 @@ pub fn history_html(
     </div>
     <div id="h-group-pane" class="hidden">
       <div class="empty{grp_empty_cls}" id="h-grp-empty">No grouped browsing history yet &mdash; assign tabs to a Tab Group to track history by group.</div>
+      {grp_bar_html}
       <div id="h-groups" style="display:flex;flex-direction:column;gap:16px;">{group_sections}</div>
     </div>
   </div>
@@ -861,9 +926,18 @@ pub fn history_html(
           if (show) anyRow = true;
         }});
         card.classList.toggle('hidden', !anyRow);
-        if (anyRow) anyCard = true;
+        if (anyRow) {{
+          anyCard = true;
+          if (q) {{
+            card.classList.remove('collapsed');
+            const ch = card.querySelector('.g-chev');
+            if (ch) ch.textContent = '\u25be';
+          }}
+        }}
       }});
       grpEmptyEl.classList.toggle('hidden', anyCard);
+      const gbar = document.querySelector('.grp-bar');
+      if (gbar) gbar.classList.toggle('hidden', !anyCard);
     }}
   }}
   function setView(m) {{
@@ -917,6 +991,28 @@ pub fn history_html(
   document.querySelectorAll('[data-rc-tab]').forEach(b => {{
     b.onclick = () => post({{ c: 'reopen_closed_at', i: +b.getAttribute('data-rc-tab') }});
   }});
+  document.querySelectorAll('[data-grp-toggle]').forEach(btn => {{
+    btn.onclick = () => {{
+      const card = btn.closest('.h-grp-card');
+      if (!card) return;
+      const collapsed = card.classList.toggle('collapsed');
+      const ch = btn.querySelector('.g-chev');
+      if (ch) ch.textContent = collapsed ? '\u25b8' : '\u25be';
+    }};
+  }});
+  const toggleAllBtn = document.getElementById('h-grp-toggle-all');
+  if (toggleAllBtn) {{
+    toggleAllBtn.onclick = () => {{
+      const cards = Array.from(grpHost.querySelectorAll('.h-grp-card'));
+      const anyCollapsed = cards.some(c => c.classList.contains('collapsed'));
+      cards.forEach(c => {{
+        c.classList.toggle('collapsed', !anyCollapsed);
+        const ch = c.querySelector('.g-chev');
+        if (ch) ch.textContent = anyCollapsed ? '\u25be' : '\u25b8';
+      }});
+      toggleAllBtn.textContent = anyCollapsed ? 'Collapse all' : 'Expand all';
+    }};
+  }}
   document.querySelectorAll('[data-open-hist-grp]').forEach(b => {{
     b.onclick = () => post({{
       c: 'open_history_group',
@@ -4897,5 +4993,51 @@ mod tests {
         assert!(html.contains("Last used"));
         assert!(!html.contains("<script>xss</script>"));
         assert!(html.contains("&lt;script&gt;xss&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn history_html_renders_favicons_and_multiple_collapsible_groups() {
+        let pal = compute_palette("light", "blue", false);
+        let g1 = crate::storage::TabGroup {
+            name: "Work".into(),
+            color: 1,
+        };
+        let g2 = crate::storage::TabGroup {
+            name: "Docs".into(),
+            color: 4,
+        };
+        let g3 = crate::storage::TabGroup {
+            name: "Media".into(),
+            color: 2,
+        };
+        let entries = vec![
+            HistoryEntry {
+                title: "GitHub".into(),
+                url: "https://github.com/jearemy1/rust-chrome".into(),
+                visited_at: 1_700_000_000,
+                group: Some(g1),
+            },
+            HistoryEntry {
+                title: "Rust Docs".into(),
+                url: "https://docs.rs/wry".into(),
+                visited_at: 1_700_000_010,
+                group: Some(g2),
+            },
+            HistoryEntry {
+                title: "YouTube".into(),
+                url: "https://www.youtube.com/".into(),
+                visited_at: 1_700_000_020,
+                group: Some(g3),
+            },
+        ];
+        let html = history_html(&entries, &[], &[], &pal);
+        assert!(html.contains("https://www.google.com/s2/favicons?domain=github.com&sz=32"));
+        assert!(html.contains("h-fav-ch"));
+        assert!(html.contains("By group (3)"));
+        assert!(html.contains("3 tab groups in history"));
+        assert!(html.contains("h-grp-toggle-all"));
+        assert!(html.contains("data-grp-toggle"));
+        assert!(html.contains("1 sites &middot; 1 visits"));
+        assert!(html.contains("h-grp-card collapsed"));
     }
 }
