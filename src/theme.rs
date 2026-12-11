@@ -53,22 +53,17 @@ impl ThemePalette {
 
     /// Win32 COLORREF (`0x00BBGGRR`) for blending the native title bar with the tab strip.
     pub fn strip_colorref(&self) -> u32 {
-        let (r, g, b) = parse_hex(&self.strip).unwrap_or(if self.dark {
-            (32, 33, 36)
-        } else {
-            (222, 225, 230)
-        });
-        ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+        hex_to_colorref(&self.strip, if self.dark { (32, 33, 36) } else { (222, 225, 230) })
     }
 
     /// Win32 COLORREF (`0x00BBGGRR`) for the native window title text.
     pub fn fg_colorref(&self) -> u32 {
-        let (r, g, b) = parse_hex(&self.fg).unwrap_or(if self.dark {
-            (232, 234, 237)
-        } else {
-            (32, 33, 36)
-        });
-        ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+        hex_to_colorref(&self.fg, if self.dark { (232, 234, 237) } else { (32, 33, 36) })
+    }
+
+    /// Win32 COLORREF (`0x00BBGGRR`) for the split divider & window rim.
+    pub fn border_colorref(&self) -> u32 {
+        hex_to_colorref(&self.border, if self.dark { (60, 64, 67) } else { (218, 220, 224) })
     }
 
     /// CSS custom properties matching the active Chrome theme & dark/light polarity.
@@ -128,6 +123,11 @@ fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
     let g = u8::from_str_radix(&h[2..4], 16).ok()?;
     let b = u8::from_str_radix(&h[4..6], 16).ok()?;
     Some((r, g, b))
+}
+
+fn hex_to_colorref(hex: &str, fallback: (u8, u8, u8)) -> u32 {
+    let (r, g, b) = parse_hex(hex).unwrap_or(fallback);
+    ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
 }
 
 fn fmt_hex(rgb: (u8, u8, u8)) -> String {

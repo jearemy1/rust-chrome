@@ -25,6 +25,8 @@ pub struct ExtensionRecord {
     pub chrome_id: Option<String>,
     #[serde(default)]
     pub ram_impact: String,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -756,6 +758,81 @@ pub fn ensure_staged_action_hook(dir: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+pub fn read_extension_manifest_json(ext_dir: &Path) -> Option<serde_json::Value> {
+    let raw = std::fs::read_to_string(ext_dir.join("manifest.json")).ok()?;
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    serde_json::from_str(trimmed).ok()
+}
+
+pub fn sanitize_ext_storage_id(ext_id: &str) -> Option<String> {
+    let clean = ext_id.trim().to_ascii_lowercase();
+    if clean.is_empty()
+        || clean.len() > 64
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+pub fn ext_storage_path(profile: &str, ext_id: &str) -> Option<PathBuf> {
+    let safe_id = sanitize_ext_storage_id(ext_id)?;
+    Some(
+        crate::storage::data_dir_for(profile)
+            .join("ext-storage")
+            .join(format!("{safe_id}.json")),
+    )
+}
+
+pub fn load_ext_storage(
+    profile: &str,
+    ext_id: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let Some(path) = ext_storage_path(profile, ext_id) else {
+        return serde_json::Map::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return serde_json::Map::new();
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+pub fn save_ext_storage(
+    profile: &str,
+    ext_id: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    const MAX_EXT_STORAGE_BYTES: usize = 5 * 1024 * 1024;
+    let Some(path) = ext_storage_path(profile, ext_id) else {
+        return false;
+    };
+    let Ok(bytes) = serde_json::to_vec(map) else {
+        return false;
+    };
+    if bytes.len() > MAX_EXT_STORAGE_BYTES {
+        return false;
+    }
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, bytes).is_err() {
+        return false;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return std::fs::rename(&tmp, &path).is_ok();
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,5 +1052,21 @@ mod tests {
         assert!(esm_txt.starts_with("import \"/rc_sw_shim.js\";\n"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ext_storage_sanitizes_ids_and_persists_per_extension() {
+        assert!(ext_storage_path("Default", "../evil").is_none());
+        assert!(ext_storage_path("Default", "").is_none());
+        let p = ext_storage_path("Default", "AbCdEfGh").unwrap();
+        assert!(p.to_string_lossy().ends_with("abcdefgh.json"));
+        let mut map = serde_json::Map::new();
+        map.insert("token".into(), serde_json::json!("ok"));
+        assert!(save_ext_storage("Default", "test_slice34_ext", &map));
+        let loaded = load_ext_storage("Default", "test_slice34_ext");
+        assert_eq!(loaded.get("token"), Some(&serde_json::json!("ok")));
+        if let Some(path) = ext_storage_path("Default", "test_slice34_ext") {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }

@@ -296,6 +296,23 @@ pub fn omnibox_rank(query: &str, title: &str, url: &str) -> Option<u8> {
     None
 }
 
+pub const TRANSLATE_LANGUAGES: &[(&str, &str)] = &[
+    ("en", "English"),
+    ("id", "Indonesian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("zh-CN", "Chinese"),
+    ("es", "Spanish"),
+    ("fr", "French"),
+    ("de", "German"),
+    ("pt", "Portuguese"),
+    ("ar", "Arabic"),
+    ("ru", "Russian"),
+    ("vi", "Vietnamese"),
+    ("th", "Thai"),
+    ("hi", "Hindi"),
+];
+
 /// Map a browser language setting (e.g. `en-US`, `id`, `ja`) to Google Translate code + English UI label.
 pub fn translate_language_info(lang: &str) -> (&'static str, &'static str) {
     let norm = lang.trim().to_ascii_lowercase();
@@ -308,6 +325,11 @@ pub fn translate_language_info(lang: &str) -> (&'static str, &'static str) {
         "fr" | "fr-fr" => ("fr", "French"),
         "de" | "de-de" => ("de", "German"),
         "pt-br" | "pt" | "pt-pt" => ("pt", "Portuguese"),
+        "ar" | "ar-sa" => ("ar", "Arabic"),
+        "ru" | "ru-ru" => ("ru", "Russian"),
+        "vi" | "vi-vn" => ("vi", "Vietnamese"),
+        "th" | "th-th" => ("th", "Thai"),
+        "hi" | "hi-in" => ("hi", "Hindi"),
         _ => ("en", "English"),
     }
 }
@@ -323,6 +345,21 @@ pub fn translate_url_to(page: &str, target_lang: &str) -> String {
         "https://translate.google.com/translate?sl=auto&tl={tl}&u={}",
         pct(page)
     )
+}
+
+/// Extract the original HTTP(S) page URL from a `translate.google.com/translate?u=...` URL.
+pub fn unwrap_translate_original_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "translate.google.com" && !host.starts_with("translate.google.") {
+        return None;
+    }
+    if parsed.path() != "/translate" {
+        return None;
+    }
+    let orig = parsed.query_pairs().find(|(k, _)| k == "u")?.1.into_owned();
+    let clean = sanitize_bookmark_url(&orig);
+    if clean.is_empty() { None } else { Some(clean) }
 }
 
 /// Chrome "Search Google for ...": plain web search for arbitrary text.
@@ -354,6 +391,9 @@ pub fn normalize_with(search: &str, input: &str) -> String {
         if lower.starts_with(p) {
             return s.to_string();
         }
+    }
+    if lower.starts_with("view-source:http://") || lower.starts_with("view-source:https://") {
+        return s.to_string();
     }
     if !s.contains(' ') {
         let has_port = s
@@ -443,6 +483,87 @@ pub fn is_nav_url(u: &str) -> bool {
         || lower.starts_with("https://")
         || lower.starts_with("rustchrome://")
         || lower.starts_with("chrome-extension://")
+        || lower.starts_with("view-source:http://")
+        || lower.starts_with("view-source:https://")
+}
+
+pub fn build_text_fragment_url(base_url: &str, selected_text: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(base_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let collapsed: String = selected_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    parsed.set_fragment(None);
+    let mut enc = String::with_capacity(trimmed.len() + 16);
+    for b in trimmed.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')') {
+            enc.push(*b as char);
+        } else {
+            enc.push('%');
+            enc.push_str(&format!("{b:02X}"));
+        }
+    }
+    Some(format!("{parsed}#:~:text={enc}"))
+}
+
+pub fn strip_tracking_params(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return trimmed.to_string();
+    }
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            let low = k.to_ascii_lowercase();
+            !(low.starts_with("utm_")
+                || matches!(
+                    low.as_str(),
+                    "fbclid"
+                        | "gclid"
+                        | "dclid"
+                        | "gbraid"
+                        | "wbraid"
+                        | "msclkid"
+                        | "mc_cid"
+                        | "mc_eid"
+                        | "igshid"
+                        | "si"
+                        | "ref_src"
+                        | "ref_url"
+                        | "yclid"
+                        | "_hsenc"
+                        | "_hsmi"
+                        | "mkt_tok"
+                        | "vero_conv"
+                        | "vero_id"
+                        | "_openstat"
+                ))
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.clear();
+        for (k, v) in kept {
+            pairs.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
 }
 
 pub fn sanitize_search_url(raw: &str) -> Option<String> {
@@ -668,6 +789,14 @@ mod tests {
         assert!(tr_ja.starts_with("https://translate.google.com/translate?sl=auto&tl=ja&u="));
         assert_eq!(translate_label("en-US"), "Translate to English");
         assert_eq!(translate_label("id"), "Translate to Indonesian");
+        assert_eq!(
+            unwrap_translate_original_url(&tr_ja).as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            unwrap_translate_original_url("https://translate.google.com/translate?sl=auto&tl=en&u=javascript:alert(1)"),
+            None
+        );
     }
 
     #[test]
@@ -691,6 +820,26 @@ mod tests {
         assert!(sanitize_home_url(search, "javascript:alert(1)").is_some()); // treated as search query
         assert!(sanitize_home_url(search, "file:///C:/Windows/win.ini").is_some()); // treated as search query
         assert!(!is_nav_url("file:///C:/Windows/win.ini"));
+        assert!(!is_nav_url("view-source:file:///C:/Windows/win.ini"));
+        assert!(!is_nav_url("view-source:rustchrome://settings"));
+        assert!(is_nav_url("view-source:https://example.com"));
+        assert_eq!(
+            build_text_fragment_url("https://example.com/post#old", "  hello - world  ").as_deref(),
+            Some("https://example.com/post#:~:text=hello%20%2D%20world")
+        );
+        assert!(build_text_fragment_url("rustchrome://settings", "hello").is_none());
+        assert_eq!(
+            strip_tracking_params("https://www.youtube.com/watch?v=dQw4&si=track123&utm_source=x#t=5"),
+            "https://www.youtube.com/watch?v=dQw4#t=5"
+        );
+        assert_eq!(
+            strip_tracking_params("https://example.com/post?fbclid=abc&gclid=def"),
+            "https://example.com/post"
+        );
+        assert_eq!(
+            strip_tracking_params("rustchrome://settings?utm_source=x"),
+            "rustchrome://settings?utm_source=x"
+        );
         assert!(is_nav_url("chrome-extension://abcdefghijklmnop/popup.html"));
         assert!(matches!(assess("chrome-extension://abc/popup.html"), Sec::Neutral));
     }

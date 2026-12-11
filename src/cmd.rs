@@ -96,9 +96,15 @@ pub enum Cmd {
     LinkBlocked(u64, String),
     ResetWarnings,
     ReopenClosedAt(usize),
+    ReopenClosedGroup(usize),
+    OpenHistoryGroup(TabGroup),
     StopTab,
     CloseLeft(u64),
     CloseExtPopup,
+    ResizeExtPopup {
+        width: f64,
+        height: f64,
+    },
     SavePage,
     SavePageReady {
         title: String,
@@ -129,18 +135,131 @@ pub enum Cmd {
     History,
     Downloads,
     Bookmarks,
+    Passwords,
     Settings,
     Extensions,
+    PasswordUpsert {
+        id: u64,
+        origin: String,
+        name: String,
+        username: String,
+        password: String,
+        note: String,
+    },
+    PasswordDelete(u64),
+    PasswordImportCsvPick,
+    PasswordCsvPicked(Option<String>),
+    PasswordScanDownloads,
+    PasswordImportScanned {
+        remove_file: bool,
+    },
+    PasswordExportCsv,
+    PasswordOpenChromeExport,
+    PasswordCapture {
+        tab_id: u64,
+        username: String,
+        password: String,
+    },
+    PasswordSaveConfirm,
+    PasswordSaveDismiss,
     Help,
     Shortcuts,
     CreateDesktopShortcut,
     ToggleSecureDns,
     SetSecureDnsProvider(String),
+    ToggleAutofillAddresses,
+    ToggleAutofillPayments,
+    AddSavedAddress {
+        name: String,
+        phone: String,
+        email: String,
+        street: String,
+        city: String,
+        postal: String,
+    },
+    RemoveSavedAddress(u64),
+    SetFontSettings {
+        size: u8,
+        min_size: u8,
+        standard: String,
+        serif: String,
+        sans: String,
+        mono: String,
+    },
+    AddSiteSearch {
+        keyword: String,
+        name: String,
+        url: String,
+    },
+    RemoveSiteSearch(String),
+    ToggleHttpsFirst,
+    ToggleSendDnt,
+    SetThirdPartyCookiesMode(String),
+    ToggleClearCookiesOnExit,
+    OpenWindowsDefaultApps,
+    RegisterDefaultBrowser,
+    OpenProfilePicker,
+    PickStartupProfile(String),
+    PickStartupGuest,
+    SetProfilePickerOnStartup(bool),
+    OpenWindowsProxySettings,
+    ToggleCaretBrowsing,
+    ToggleFocusOutline,
+    ToggleConfirmCloseMultiTab,
+    ResetAllSettings,
     Exit,
     ReloadTab(u64),
     Duplicate(u64),
     TogglePin(u64),
     ToggleMute(u64),
+    ToggleMuteSite(u64),
+    MediaRefresh,
+    MediaControl {
+        id: u64,
+        action: String,
+    },
+    TogglePip(u64),
+    TabMediaSnapshot {
+        id: u64,
+        has_media: bool,
+        playing: bool,
+        has_video: bool,
+        in_pip: bool,
+        title: String,
+        artist: String,
+        duration: f64,
+        current_time: f64,
+        pip_status: String,
+    },
+    TabHoverMemProbe,
+    TabMemSnapshot(Vec<(u32, u64, Vec<String>)>),
+    ToggleSidePanel,
+    OpenSidePanelTab(String),
+    ReadingListAddCurrent,
+    ReadingListSetRead {
+        url: String,
+        read: bool,
+    },
+    ReadingListRemove(String),
+    SaveTabGroup {
+        group: TabGroup,
+        pin_to_bar: bool,
+    },
+    OpenSavedGroup {
+        id: u64,
+        new_window: bool,
+    },
+    TogglePinExtension(String),
+    ToggleSavedGroupPin(u64),
+    DeleteSavedGroup(u64),
+    OpenGuest,
+    ExitGuest,
+    TranslatePage {
+        target_lang: String,
+        new_tab: bool,
+    },
+    SafetyCheckRun,
+    SafetyCheckEnableProtections,
     GroupNewTab(u64),
     GroupAssign {
         id: u64,
@@ -325,6 +444,76 @@ pub enum Cmd {
     },
     NtpRemoveShortcut(String),
     NtpRestoreShortcuts,
+    WinDrag,
+    WinMinimize,
+    WinMaximizeToggle,
+    WinClose,
+    WinResize(String),
+    TearOffTab {
+        id: u64,
+        screen_x: f64,
+        screen_y: f64,
+    },
+    TabHoverPreview(u64),
+    TabPreviewReady {
+        id: u64,
+        data_url: String,
+    },
+    ClearSiteZoom(String),
+    InstallApp,
+    OpenInBrowserWindow,
+    ViewSource,
+    CopyLinkToHighlight {
+        page_url: String,
+        text: String,
+    },
+    CopySelectionHighlight,
+    AddressAutofillPrompt(u64),
+    AddressAutofillExec(u64),
+    AddressAutofillDismiss,
+    ExtStorageChanged {
+        ext_id: String,
+        area: String,
+        changes: serde_json::Value,
+    },
+    ExtRuntimeMessage {
+        ext_id: String,
+        sender_tab_id: u64,
+        req_id: u64,
+        win_tok: u64,
+        message: serde_json::Value,
+    },
+    ToggleCookieBanners,
+    CopyCleanLink,
+    CaptureScreenshot {
+        full_page: bool,
+        copy_to_clipboard: bool,
+    },
+    ScreenshotReady {
+        title: String,
+        url: String,
+        b64_png: String,
+        full_page: bool,
+        copy_to_clipboard: bool,
+    },
+    CloseDuplicateTabs,
+    SwitchWorkspace(String),
+    CreateWorkspace {
+        name: String,
+        color: u8,
+    },
+    RenameWorkspace {
+        id: String,
+        name: String,
+        color: u8,
+    },
+    DeleteWorkspace(String),
+    SetCustomShortcut {
+        action: String,
+        combo: String,
+    },
+    ResetCustomShortcuts,
+    RunShortcutAction(String),
 }
 
 pub fn dispatch_ui_for_window(proxy: &EventLoopProxy<Cmd>, win_token: u64, body: &str) {
@@ -345,7 +534,9 @@ pub fn dispatch_ext_popup(
     source_uri: &str,
     body: &str,
 ) {
-    if let Some(cmd @ Cmd::ExtBridgeRequest { .. }) = parse_content_cmd(0, source_uri, body) {
+    if let Some(cmd @ (Cmd::ExtBridgeRequest { .. } | Cmd::ResizeExtPopup { .. })) =
+        parse_content_cmd(0, source_uri, body)
+    {
         let _ = proxy.send_event(Cmd::ForWindow(win_token, Box::new(cmd)));
     }
 }
@@ -489,6 +680,7 @@ pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
         "history" => Cmd::History,
         "downloads" => Cmd::Downloads,
         "bookmarks" => Cmd::Bookmarks,
+        "passwords" => Cmd::Passwords,
         "settings" => Cmd::Settings,
         "extensions" => Cmd::Extensions,
         "help" => Cmd::Help,
@@ -502,10 +694,67 @@ pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
                 .unwrap_or(900),
         ),
         "exit" => Cmd::Exit,
+        "guest" => Cmd::OpenGuest,
+        "exit_guest" => Cmd::ExitGuest,
+        "open_profile_picker" => Cmd::OpenProfilePicker,
+        "ext_pin" => Cmd::TogglePinExtension(s.chars().take(128).collect()),
         "reload_tab" => Cmd::ReloadTab(i),
         "duplicate" => Cmd::Duplicate(i),
         "pin" => Cmd::TogglePin(i),
         "mute" => Cmd::ToggleMute(i),
+        "mute_site" => Cmd::ToggleMuteSite(i),
+        "media_refresh" => Cmd::MediaRefresh,
+        "media_ctl" => {
+            let act = match s.trim() {
+                "toggle" => "toggle",
+                "back10" => "back10",
+                "fwd10" => "fwd10",
+                "stop" => "stop",
+                _ => return None,
+            };
+            Cmd::MediaControl {
+                id: i,
+                action: act.to_string(),
+            }
+        }
+        "pip" => Cmd::TogglePip(i),
+        "tab_hover_mem" => Cmd::TabHoverMemProbe,
+        "tab_hover_preview" => Cmd::TabHoverPreview(i),
+        "tear_off_tab" => {
+            let sx = v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let sy = v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if sx.is_finite() && sy.is_finite() {
+                Cmd::TearOffTab {
+                    id: i,
+                    screen_x: sx,
+                    screen_y: sy,
+                }
+            } else {
+                return None;
+            }
+        }
+        "side_panel_toggle" => Cmd::ToggleSidePanel,
+        "side_panel_open" => Cmd::OpenSidePanelTab(s.chars().take(24).collect()),
+        "rl_add_current" => Cmd::ReadingListAddCurrent,
+        "rl_set_read" => Cmd::ReadingListSetRead {
+            url: u.chars().take(2048).collect(),
+            read: b,
+        },
+        "rl_remove" => Cmd::ReadingListRemove(u.chars().take(2048).collect()),
+        "saved_group_save" => Cmd::SaveTabGroup {
+            group: TabGroup {
+                name: sanitize_group_name(name),
+                color: clamp_group_color(color),
+            },
+            pin_to_bar: v.get("b").and_then(|x| x.as_bool()).unwrap_or(true),
+        },
+        "saved_group_open" => Cmd::OpenSavedGroup { id: i, new_window: b },
+        "saved_group_pin" => Cmd::ToggleSavedGroupPin(i),
+        "saved_group_del" => Cmd::DeleteSavedGroup(i),
+        "translate_page" => Cmd::TranslatePage {
+            target_lang: s.chars().take(16).collect(),
+            new_tab: b,
+        },
         "group_new" => Cmd::GroupNewTab(i),
         "group_add" => Cmd::GroupAssign {
             id: i,
@@ -541,6 +790,8 @@ pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
         "bookmarks_bar" => Cmd::ToggleBookmarksBar,
         "export_bookmarks_html" => Cmd::ExportBookmarksHtml,
         "import_bookmarks_html" => Cmd::ImportBookmarksHtml,
+        "pw_save_confirm" => Cmd::PasswordSaveConfirm,
+        "pw_save_dismiss" => Cmd::PasswordSaveDismiss,
         "command_palette" => Cmd::CommandPalette,
         "reading_mode" => Cmd::ReadingMode,
         "qr_code" => {
@@ -566,6 +817,65 @@ pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
                 .unwrap_or(0.5)
                 .clamp(0.25, 0.75),
         ),
+        "win_drag" => Cmd::WinDrag,
+        "win_min" => Cmd::WinMinimize,
+        "win_max" => Cmd::WinMaximizeToggle,
+        "win_close" => Cmd::WinClose,
+        "install_app" => Cmd::InstallApp,
+        "open_in_browser" => Cmd::OpenInBrowserWindow,
+        "view_source" => Cmd::ViewSource,
+        "copy_highlight" => Cmd::CopySelectionHighlight,
+        "addr_fill_exec" => Cmd::AddressAutofillExec(i),
+        "addr_fill_dismiss" => Cmd::AddressAutofillDismiss,
+        "toggle_cookie_banners" => Cmd::ToggleCookieBanners,
+        "copy_clean_link" => Cmd::CopyCleanLink,
+        "screenshot" => Cmd::CaptureScreenshot {
+            full_page: b,
+            copy_to_clipboard: k == "copy" || v.get("copy").and_then(|x| x.as_bool()).unwrap_or(false),
+        },
+        "close_duplicates" => Cmd::CloseDuplicateTabs,
+        "ws_switch" => Cmd::SwitchWorkspace(s.trim().chars().take(64).collect()),
+        "ws_create" => Cmd::CreateWorkspace {
+            name: crate::storage::sanitize_workspace_name(name),
+            color: clamp_group_color(color),
+        },
+        "ws_rename" => Cmd::RenameWorkspace {
+            id: s.trim().chars().take(64).collect(),
+            name: crate::storage::sanitize_workspace_name(name),
+            color: clamp_group_color(color),
+        },
+        "ws_delete" => Cmd::DeleteWorkspace(s.trim().chars().take(64).collect()),
+        "set_shortcut" => {
+            if !crate::storage::is_valid_shortcut_action(k) {
+                return None;
+            }
+            let cleaned = if s.trim().is_empty() {
+                String::new()
+            } else {
+                crate::storage::sanitize_shortcut_combo(s)?
+            };
+            Cmd::SetCustomShortcut {
+                action: k.to_string(),
+                combo: cleaned,
+            }
+        }
+        "reset_shortcuts" => Cmd::ResetCustomShortcuts,
+        "shortcut_action" => {
+            if !crate::storage::is_valid_shortcut_action(s) {
+                return None;
+            }
+            Cmd::RunShortcutAction(s.to_string())
+        }
+        "clear_site_zoom" => Cmd::ClearSiteZoom(s.trim().chars().take(256).collect()),
+        "win_resize" => {
+            let dir = match s.trim().to_ascii_lowercase().as_str() {
+                "n" | "s" | "w" | "e" | "nw" | "ne" | "sw" | "se" => {
+                    s.trim().to_ascii_lowercase()
+                }
+                _ => return None,
+            };
+            Cmd::WinResize(dir)
+        }
         "open_tab_menu" => Cmd::OpenTabMenu {
             id: i,
             x: v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0),
@@ -598,6 +908,12 @@ pub fn parse_ui_cmd(body: &str) -> Option<Cmd> {
         },
         "stop" => Cmd::StopTab,
         "reopen_closed_at" => Cmd::ReopenClosedAt(
+            v.get("i")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .unwrap_or(usize::MAX),
+        ),
+        "reopen_closed_group" => Cmd::ReopenClosedGroup(
             v.get("i")
                 .and_then(|x| x.as_u64())
                 .map(|x| x as usize)
@@ -691,12 +1007,27 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
     if body.len() > max_len {
         return None;
     }
-    if cfg!(target_os = "windows") && !trusted_internal && trusted_ext.is_none() {
-        return None;
-    }
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let c = v.get("c").and_then(|x| x.as_str()).unwrap_or("");
+    if cfg!(target_os = "windows")
+        && !trusted_internal
+        && trusted_ext.is_none()
+        && !matches!(c, "pw_capture" | "addr_prompt")
+    {
+        return None;
+    }
     if let Some(ext_id) = trusted_ext {
+        if c == "ext_popup_resize" {
+            let w = v.get("w").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let h = v.get("h").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                return Some(Cmd::ResizeExtPopup {
+                    width: w,
+                    height: h,
+                });
+            }
+            return None;
+        }
         if c != "ext_bridge" {
             return None;
         }
@@ -781,6 +1112,24 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
             bucket: s.chars().take(40).collect(),
             tz_offset,
         },
+        "reopen_closed_at" if trusted_internal => Cmd::ReopenClosedAt(
+            v.get("i")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .unwrap_or(usize::MAX),
+        ),
+        "reopen_closed_group" if trusted_internal => Cmd::ReopenClosedGroup(
+            v.get("i")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize)
+                .unwrap_or(usize::MAX),
+        ),
+        "open_history_group" if trusted_internal => Cmd::OpenHistoryGroup(TabGroup {
+            name: sanitize_group_name(name),
+            color: clamp_group_color(
+                v.get("color").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+            ),
+        }),
         "theme" if trusted_internal => Cmd::Theme,
         "set_theme" if trusted_internal => Cmd::SetThemeMode(s.chars().take(16).collect()),
         "set_theme_color" if trusted_internal => Cmd::SetThemeColor(s.chars().take(32).collect()),
@@ -848,6 +1197,9 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
                 .parse()
                 .unwrap_or(1.0),
         ),
+        "clear_site_zoom" if trusted_internal => {
+            Cmd::ClearSiteZoom(s.trim().chars().take(256).collect())
+        }
         "set_home" if trusted_internal => Cmd::SetHome(u.chars().take(2048).collect()),
         "set_search" if trusted_internal => Cmd::SetSearch(u.chars().take(256).collect()),
         "reset_warnings" if trusted_internal => Cmd::ResetWarnings,
@@ -884,6 +1236,9 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
         "ext_toggle" if trusted_internal => {
             Cmd::ToggleExtension(s.chars().take(128).collect(), b)
         }
+        "ext_pin" if trusted_internal => {
+            Cmd::TogglePinExtension(s.chars().take(128).collect())
+        }
         "ext_pause_heavy" if trusted_internal => Cmd::PauseHeavyExtensions,
         "ext_remove" if trusted_internal => Cmd::RemoveExtension(s.chars().take(128).collect()),
         "ext_open" if trusted_internal => Cmd::OpenExtensionPage {
@@ -914,13 +1269,123 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
         "auto_sync_chrome" if trusted_internal => Cmd::ToggleAutoSyncChrome,
         "skip_chrome_onboarding" if trusted_internal => Cmd::SkipChromeOnboarding,
         "sync_linked_chrome" if trusted_internal => Cmd::SyncLinkedChromeNow,
+        "toggle_autofill_addr" if trusted_internal => Cmd::ToggleAutofillAddresses,
+        "safety_check_run" if trusted_internal => Cmd::SafetyCheckRun,
+        "safety_fix_protections" if trusted_internal => Cmd::SafetyCheckEnableProtections,
+        "toggle_autofill_pay" if trusted_internal => Cmd::ToggleAutofillPayments,
+        "add_saved_address" if trusted_internal => Cmd::AddSavedAddress {
+            name: name.chars().take(100).collect(),
+            phone: v.get("phone").and_then(|x| x.as_str()).unwrap_or("").chars().take(40).collect(),
+            email: v.get("email").and_then(|x| x.as_str()).unwrap_or("").chars().take(120).collect(),
+            street: s.chars().take(200).collect(),
+            city: v.get("city").and_then(|x| x.as_str()).unwrap_or("").chars().take(80).collect(),
+            postal: v.get("postal").and_then(|x| x.as_str()).unwrap_or("").chars().take(24).collect(),
+        },
+        "del_saved_address" if trusted_internal => Cmd::RemoveSavedAddress(i),
+        "set_fonts" if trusted_internal => Cmd::SetFontSettings {
+            size: v.get("i").and_then(|x| x.as_u64()).unwrap_or(16) as u8,
+            min_size: v.get("min").and_then(|x| x.as_u64()).unwrap_or(0) as u8,
+            standard: s.chars().take(48).collect(),
+            serif: v.get("serif").and_then(|x| x.as_str()).unwrap_or("Times New Roman").chars().take(48).collect(),
+            sans: v.get("sans").and_then(|x| x.as_str()).unwrap_or("Arial").chars().take(48).collect(),
+            mono: v.get("mono").and_then(|x| x.as_str()).unwrap_or("Consolas").chars().take(48).collect(),
+        },
+        "add_site_search" if trusted_internal => Cmd::AddSiteSearch {
+            keyword: g_name.chars().take(24).collect(),
+            name: name.chars().take(48).collect(),
+            url: u.chars().take(1024).collect(),
+        },
+        "del_site_search" if trusted_internal => Cmd::RemoveSiteSearch(s.chars().take(24).collect()),
+        "toggle_https_first" if trusted_internal => Cmd::ToggleHttpsFirst,
+        "toggle_dnt" if trusted_internal => Cmd::ToggleSendDnt,
+        "set_cookie_mode" if trusted_internal => Cmd::SetThirdPartyCookiesMode(s.chars().take(32).collect()),
+        "toggle_clear_on_exit" if trusted_internal => Cmd::ToggleClearCookiesOnExit,
+        "open_default_apps" if trusted_internal => Cmd::OpenWindowsDefaultApps,
+        "register_default_browser" if trusted_internal => Cmd::RegisterDefaultBrowser,
+        "open_profile_picker" if trusted_internal => Cmd::OpenProfilePicker,
+        "pick_startup_profile" if trusted_internal => {
+            Cmd::PickStartupProfile(s.chars().take(64).collect())
+        }
+        "pick_startup_guest" if trusted_internal => Cmd::PickStartupGuest,
+        "set_profile_picker_on_startup" if trusted_internal => {
+            Cmd::SetProfilePickerOnStartup(v.get("b").and_then(|x| x.as_bool()).unwrap_or(true))
+        }
+        "open_proxy_settings" if trusted_internal => Cmd::OpenWindowsProxySettings,
+        "toggle_caret" if trusted_internal => Cmd::ToggleCaretBrowsing,
+        "toggle_focus_outline" if trusted_internal => Cmd::ToggleFocusOutline,
+        "toggle_confirm_close" if trusted_internal => Cmd::ToggleConfirmCloseMultiTab,
+        "reset_all_settings" if trusted_internal => Cmd::ResetAllSettings,
         "print" => Cmd::Print,
         "find" => Cmd::Find,
         "history" => Cmd::History,
         "downloads" => Cmd::Downloads,
         "bookmarks" => Cmd::Bookmarks,
+        "passwords" if trusted_internal => Cmd::Passwords,
         "settings" => Cmd::Settings,
         "extensions" => Cmd::Extensions,
+        "pw_upsert" if trusted_internal => Cmd::PasswordUpsert {
+            id: v.get("i").and_then(|x| x.as_u64()).unwrap_or(0),
+            origin: u.chars().take(2048).collect(),
+            name: g_name.chars().take(120).collect(),
+            username: name.chars().take(160).collect(),
+            password: s.chars().take(512).collect(),
+            note: v
+                .get("note")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(512)
+                .collect(),
+        },
+        "pw_delete" if trusted_internal => Cmd::PasswordDelete(i),
+        "pw_import_csv" if trusted_internal => Cmd::PasswordImportCsvPick,
+        "pw_scan_dl" if trusted_internal => Cmd::PasswordScanDownloads,
+        "pw_import_scanned" if trusted_internal => Cmd::PasswordImportScanned { remove_file: b },
+        "pw_export_csv" if trusted_internal => Cmd::PasswordExportCsv,
+        "pw_open_chrome_export" if trusted_internal => Cmd::PasswordOpenChromeExport,
+        "pw_capture" => {
+            let un = name.trim();
+            if un.is_empty() || s.is_empty() || un.len() > 160 || s.len() > 512 {
+                return None;
+            }
+            Cmd::PasswordCapture {
+                tab_id: tab,
+                username: un.to_string(),
+                password: s.to_string(),
+            }
+        }
+        "addr_prompt" => {
+            if !crate::passwords::is_autofillable_origin(source_uri) {
+                return None;
+            }
+            Cmd::AddressAutofillPrompt(tab)
+        }
+        "view_source" if trusted_internal => Cmd::ViewSource,
+        "copy_highlight" if trusted_internal => Cmd::CopySelectionHighlight,
+        "addr_fill_exec" if trusted_internal => Cmd::AddressAutofillExec(i),
+        "addr_fill_dismiss" if trusted_internal => Cmd::AddressAutofillDismiss,
+        "toggle_cookie_banners" if trusted_internal => Cmd::ToggleCookieBanners,
+        "copy_clean_link" if trusted_internal => Cmd::CopyCleanLink,
+        "screenshot" if trusted_internal => Cmd::CaptureScreenshot {
+            full_page: b,
+            copy_to_clipboard: k == "copy" || v.get("copy").and_then(|x| x.as_bool()).unwrap_or(false),
+        },
+        "close_duplicates" if trusted_internal => Cmd::CloseDuplicateTabs,
+        "set_shortcut" if trusted_internal => {
+            if !crate::storage::is_valid_shortcut_action(k) {
+                return None;
+            }
+            let cleaned = if s.trim().is_empty() {
+                String::new()
+            } else {
+                crate::storage::sanitize_shortcut_combo(s)?
+            };
+            Cmd::SetCustomShortcut {
+                action: k.to_string(),
+                combo: cleaned,
+            }
+        }
+        "reset_shortcuts" if trusted_internal => Cmd::ResetCustomShortcuts,
         "incognito" => Cmd::Incognito,
         "fullscreen" => Cmd::Fullscreen,
         "key" => match k {
@@ -958,6 +1423,16 @@ mod tests {
         assert!(parse_content_cmd(1, evil, r#"{"c":"bookmark_delete_folder","name":"Work"}"#).is_none());
         assert!(parse_content_cmd(1, evil, r#"{"c":"bookmark_rename","i":0,"name":"X","s":""}"#).is_none());
         assert!(parse_content_cmd(1, evil, r#"{"c":"bookmark_sort","s":""}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"reopen_closed_group","i":0}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"open_history_group","name":"Work","color":1}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"pw_upsert","u":"https://x.com","name":"a","s":"b"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"pw_delete","i":1}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"pw_import_scanned","b":false}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"toggle_https_first"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"add_site_search","g_name":"gh","u":"https://github.com/search?q={}"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"set_fonts","i":18}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"reset_all_settings"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"open_default_apps"}"#).is_none());
         assert!(parse_content_cmd(1, evil, r#"{"c":"history_delete","i":0}"#).is_none());
         assert!(parse_content_cmd(1, evil, r#"{"c":"history_delete_day","s":"Today"}"#).is_none());
         assert!(parse_content_cmd(1, evil, r#"{"c":"set_startup_mode","s":"new_tab"}"#).is_none());
@@ -966,6 +1441,57 @@ mod tests {
         assert!(parse_content_cmd(1, evil, r#"{"c":"set_lang","s":"id"}"#).is_none());
         assert!(parse_content_cmd(1, "about:blank", r#"{"c":"proceed","s":"t1"}"#).is_none());
         assert!(parse_content_cmd(1, evil, r#"{"c":"ext_install","u":"C:\\ext"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"clear_site_zoom","s":"github.com"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"install_app"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"open_in_browser"}"#).is_none());
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"install_app"}"#),
+            Some(Cmd::InstallApp)
+        ));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"open_in_browser"}"#),
+            Some(Cmd::OpenInBrowserWindow)
+        ));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"clear_site_zoom","s":"github.com"}"#),
+            Some(Cmd::ClearSiteZoom(ref h)) if h == "github.com"
+        ));
+        assert!(parse_content_cmd(1, evil, r#"{"c":"view_source"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"copy_highlight"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"addr_fill_exec","i":1}"#).is_none());
+        assert!(parse_content_cmd(1, "http://insecure.example/form", r#"{"c":"addr_prompt","k":"address"}"#).is_none());
+        assert!(matches!(
+            parse_content_cmd(7, "https://checkout.example/form", r#"{"c":"addr_prompt","k":"street"}"#),
+            Some(Cmd::AddressAutofillPrompt(7))
+        ));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"view_source"}"#), Some(Cmd::ViewSource)));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"copy_highlight"}"#), Some(Cmd::CopySelectionHighlight)));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"addr_fill_exec","i":3}"#), Some(Cmd::AddressAutofillExec(3))));
+        assert!(parse_content_cmd(1, evil, r#"{"c":"toggle_cookie_banners"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"copy_clean_link"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"screenshot","b":true}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"close_duplicates"}"#).is_none());
+        assert!(matches!(parse_ui_cmd(r#"{"c":"toggle_cookie_banners"}"#), Some(Cmd::ToggleCookieBanners)));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"copy_clean_link"}"#), Some(Cmd::CopyCleanLink)));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"screenshot","b":true,"k":"copy"}"#),
+            Some(Cmd::CaptureScreenshot { full_page: true, copy_to_clipboard: true })
+        ));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"close_duplicates"}"#), Some(Cmd::CloseDuplicateTabs)));
+        assert!(parse_content_cmd(1, evil, r#"{"c":"ws_switch","s":"work"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"ws_create","name":"Work"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"set_shortcut","k":"new_tab","s":"Ctrl+Alt+T"}"#).is_none());
+        assert!(parse_content_cmd(1, evil, r#"{"c":"reset_shortcuts"}"#).is_none());
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/shortcuts", r#"{"c":"set_shortcut","k":"sleep_tab","s":"alt+q"}"#),
+            Some(Cmd::SetCustomShortcut { ref action, ref combo }) if action == "sleep_tab" && combo == "Alt+Q"
+        ));
+        assert!(parse_ui_cmd(r#"{"c":"set_shortcut","k":"bad_action","s":"Alt+Q"}"#).is_none());
+        assert!(parse_ui_cmd(r#"{"c":"set_shortcut","k":"new_tab","s":"x"}"#).is_none());
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"ws_create","name":"  Research  ","color":2}"#),
+            Some(Cmd::CreateWorkspace { ref name, color: 2 }) if name == "Research"
+        ));
         if cfg!(target_os = "windows") {
             assert!(parse_content_cmd(1, evil, r#"{"c":"find"}"#).is_none());
             assert!(parse_content_cmd(1, evil, r#"{"c":"fullscreen"}"#).is_none());
@@ -1212,5 +1738,101 @@ mod tests {
         ));
         assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"toggle_doh"}"#).is_none());
         assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"set_doh_provider","s":"google"}"#).is_none());
+        assert!(matches!(parse_ui_cmd(r#"{"c":"mute_site","i":7}"#), Some(Cmd::ToggleMuteSite(7))));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"media_refresh"}"#), Some(Cmd::MediaRefresh)));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"media_ctl","i":3,"s":"toggle"}"#),
+            Some(Cmd::MediaControl { id: 3, ref action }) if action == "toggle"
+        ));
+        assert!(parse_ui_cmd(r#"{"c":"media_ctl","i":3,"s":"evil"}"#).is_none());
+        assert!(matches!(parse_ui_cmd(r#"{"c":"pip","i":5}"#), Some(Cmd::TogglePip(5))));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"tab_hover_mem"}"#), Some(Cmd::TabHoverMemProbe)));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"mute_site","i":1}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"media_ctl","i":1,"s":"toggle"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"pip","i":1}"#).is_none());
+        assert!(matches!(parse_ui_cmd(r#"{"c":"side_panel_toggle"}"#), Some(Cmd::ToggleSidePanel)));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"side_panel_open","s":"bookmarks"}"#),
+            Some(Cmd::OpenSidePanelTab(ref t)) if t == "bookmarks"
+        ));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"rl_add_current"}"#), Some(Cmd::ReadingListAddCurrent)));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"rl_set_read","u":"https://docs.rs","b":true}"#),
+            Some(Cmd::ReadingListSetRead { ref url, read: true }) if url == "https://docs.rs"
+        ));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"saved_group_save","name":"Work","color":2,"b":true}"#),
+            Some(Cmd::SaveTabGroup { ref group, pin_to_bar: true }) if group.name == "Work" && group.color == 2
+        ));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"saved_group_open","i":5,"b":true}"#),
+            Some(Cmd::OpenSavedGroup { id: 5, new_window: true })
+        ));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"side_panel_toggle"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"rl_add_current"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"saved_group_del","i":1}"#).is_none());
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"translate_page","s":"ja","b":true}"#),
+            Some(Cmd::TranslatePage { ref target_lang, new_tab: true }) if target_lang == "ja"
+        ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"safety_check_run"}"#),
+            Some(Cmd::SafetyCheckRun)
+        ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"safety_fix_protections"}"#),
+            Some(Cmd::SafetyCheckEnableProtections)
+        ));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"translate_page","s":"en"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"safety_check_run"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"safety_fix_protections"}"#).is_none());
+        assert!(matches!(parse_ui_cmd(r#"{"c":"guest"}"#), Some(Cmd::OpenGuest)));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"exit_guest"}"#), Some(Cmd::ExitGuest)));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"ext_pin","s":"my-ext"}"#),
+            Some(Cmd::TogglePinExtension(ref id)) if id == "my-ext"
+        ));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"guest"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"ext_pin","s":"my-ext"}"#).is_none());
+        assert!(matches!(parse_ui_cmd(r#"{"c":"win_drag"}"#), Some(Cmd::WinDrag)));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"win_min"}"#), Some(Cmd::WinMinimize)));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"win_max"}"#), Some(Cmd::WinMaximizeToggle)));
+        assert!(matches!(parse_ui_cmd(r#"{"c":"win_close"}"#), Some(Cmd::WinClose)));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"win_resize","s":"nw"}"#),
+            Some(Cmd::WinResize(ref d)) if d == "nw"
+        ));
+        assert!(parse_ui_cmd(r#"{"c":"win_resize","s":"invalid"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"win_close"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"win_drag"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"win_resize","s":"n"}"#).is_none());
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"tear_off_tab","i":9,"x":320.5,"y":140.0}"#),
+            Some(Cmd::TearOffTab { id: 9, screen_x, screen_y })
+                if (screen_x - 320.5).abs() < 1e-6 && (screen_y - 140.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            parse_ui_cmd(r#"{"c":"tab_hover_preview","i":4}"#),
+            Some(Cmd::TabHoverPreview(4))
+        ));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"tear_off_tab","i":1,"x":0,"y":0}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"tab_hover_preview","i":1}"#).is_none());
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"register_default_browser"}"#),
+            Some(Cmd::RegisterDefaultBrowser)
+        ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/profile-picker", r#"{"c":"pick_startup_profile","s":"Work"}"#),
+            Some(Cmd::PickStartupProfile(ref n)) if n == "Work"
+        ));
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"register_default_browser"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"pick_startup_profile","s":"Work"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"pick_startup_guest"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example", r#"{"c":"set_profile_picker_on_startup","b":false}"#).is_none());
+        assert!(matches!(
+            parse_content_cmd(0, "chrome-extension://abcdefghijklmnop/popup.html", r#"{"c":"ext_popup_resize","w":420,"h":320}"#),
+            Some(Cmd::ResizeExtPopup { width, height }) if (width - 420.0).abs() < 1e-6 && (height - 320.0).abs() < 1e-6
+        ));
+        assert!(parse_content_cmd(0, "https://evil.example", r#"{"c":"ext_popup_resize","w":420,"h":320}"#).is_none());
     }
 }

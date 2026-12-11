@@ -2,9 +2,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::security::{host_of, html_escape, sanitize_bookmark_url};
+use crate::security::{host_of, html_escape, safe_title, sanitize_bookmark_url, sanitize_search_url};
 
 pub const MAX_PROFILES: usize = 16;
+pub const MAX_ADDRESSES: usize = 20;
+pub const MAX_SITE_SEARCHES: usize = 30;
+pub const MAX_READING_LIST: usize = 200;
+pub const MAX_SAVED_GROUPS: usize = 32;
 pub const MAX_CLOSED_TABS: usize = 25;
 pub const MAX_SESSION_TABS: usize = 64;
 pub const MAX_DOWNLOADS: usize = 200;
@@ -33,6 +37,123 @@ fn default_sleep_timeout() -> u64 {
 
 fn default_doh_provider() -> String {
     "cloudflare".into()
+}
+
+fn default_font_size() -> u8 {
+    16
+}
+
+fn default_font_standard() -> String {
+    "Segoe UI".into()
+}
+
+fn default_font_serif() -> String {
+    "Times New Roman".into()
+}
+
+fn default_font_sans() -> String {
+    "Arial".into()
+}
+
+fn default_font_mono() -> String {
+    "Consolas".into()
+}
+
+fn default_side_panel_tab() -> String {
+    "reading".into()
+}
+
+pub fn sanitize_side_panel_tab(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bookmarks" | "history" | "reading" => raw.trim().to_ascii_lowercase(),
+        _ => "reading".into(),
+    }
+}
+
+fn default_cookie_mode() -> String {
+    "block_incognito".into()
+}
+
+pub fn sanitize_font_size(sz: u8) -> u8 {
+    sz.clamp(9, 36)
+}
+
+pub fn sanitize_min_font_size(sz: u8) -> u8 {
+    sz.min(24)
+}
+
+pub fn sanitize_font_family(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+        .take(48)
+        .collect();
+    if clean.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        clean.trim().to_string()
+    }
+}
+
+pub fn sanitize_cookie_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" => "allow".into(),
+        "block_all" => "block_all".into(),
+        _ => "block_incognito".into(),
+    }
+}
+
+pub fn sanitize_site_keyword(raw: &str) -> String {
+    let stripped = raw.trim().trim_start_matches('@');
+    stripped
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+        .take(24)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+pub fn resolve_site_search_query(sites: &[SiteSearchEntry], raw_input: &str) -> Option<String> {
+    let trimmed = raw_input.trim();
+    let (kw_raw, query) = trimmed.split_once(char::is_whitespace)?;
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let kw = sanitize_site_keyword(kw_raw);
+    if kw.is_empty() {
+        return None;
+    }
+    // Require `@keyword query` or exact shortcut match from user's configured site searches.
+    if !kw_raw.starts_with('@') {
+        return None;
+    }
+    let entry = sites.iter().find(|s| s.keyword == kw)?;
+    Some(crate::security::search_url_with(&entry.url_template, q))
+}
+
+pub fn upgrade_http_if_https_first(url: &str, https_first: bool) -> String {
+    if !https_first {
+        return url.to_string();
+    }
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_string();
+    };
+    if parsed.scheme() != "http" {
+        return url.to_string();
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if host.is_empty()
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "rustchrome.localhost"
+    {
+        return url.to_string();
+    }
+    let _ = parsed.set_scheme("https");
+    parsed.to_string()
 }
 
 pub fn sanitize_doh_provider(raw: &str) -> String {
@@ -140,16 +261,28 @@ pub struct SitePermissions {
     pub clipboard: PermissionState,
     #[serde(default)]
     pub sensors: PermissionState,
+    #[serde(default)]
+    pub javascript: PermissionState,
+    #[serde(default)]
+    pub popups: PermissionState,
+    #[serde(default)]
+    pub images: PermissionState,
+    #[serde(default)]
+    pub sound: PermissionState,
 }
 
 impl SitePermissions {
-    pub const KINDS: [(&'static str, &'static str); 6] = [
+    pub const KINDS: [(&'static str, &'static str); 10] = [
         ("location", "Location"),
         ("camera", "Camera"),
         ("microphone", "Microphone"),
         ("notifications", "Notifications"),
         ("clipboard", "Clipboard"),
         ("sensors", "Motion sensors"),
+        ("javascript", "JavaScript"),
+        ("popups", "Pop-ups & redirects"),
+        ("images", "Images"),
+        ("sound", "Sound"),
     ];
 
     pub fn is_all_default(&self) -> bool {
@@ -159,6 +292,10 @@ impl SitePermissions {
             && self.notifications == PermissionState::Ask
             && self.clipboard == PermissionState::Ask
             && self.sensors == PermissionState::Ask
+            && self.javascript == PermissionState::Ask
+            && self.popups == PermissionState::Ask
+            && self.images == PermissionState::Ask
+            && self.sound == PermissionState::Ask
     }
 
     pub fn get(&self, kind: &str) -> PermissionState {
@@ -169,6 +306,10 @@ impl SitePermissions {
             "notifications" => self.notifications,
             "clipboard" => self.clipboard,
             "sensors" => self.sensors,
+            "javascript" => self.javascript,
+            "popups" => self.popups,
+            "images" => self.images,
+            "sound" => self.sound,
             _ => PermissionState::Ask,
         }
     }
@@ -181,6 +322,10 @@ impl SitePermissions {
             "notifications" => self.notifications = state,
             "clipboard" => self.clipboard = state,
             "sensors" => self.sensors = state,
+            "javascript" => self.javascript = state,
+            "popups" => self.popups = state,
+            "images" => self.images = state,
+            "sound" => self.sound = state,
             _ => return false,
         }
         true
@@ -226,8 +371,10 @@ pub struct Settings {
     pub adblock: bool,
     pub zoom: f64,
     #[serde(default)]
+    pub site_zoom: HashMap<String, f64>,
+    #[serde(default)]
     pub allowed_sites: Vec<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub restore_session: bool,
     #[serde(default = "default_true")]
     pub hardware_acceleration: bool,
@@ -269,6 +416,8 @@ pub struct Settings {
     pub send_gpc: bool,
     #[serde(default = "default_true")]
     pub block_third_party_trackers: bool,
+    #[serde(default = "default_true")]
+    pub block_cookie_banners: bool,
     #[serde(default)]
     pub filter_lists: Vec<FilterListEntry>,
     #[serde(default = "default_sleep_timeout")]
@@ -287,10 +436,338 @@ pub struct Settings {
     pub ntp_shortcuts: Vec<NtpShortcut>,
     #[serde(default)]
     pub custom_search_override: bool,
+    #[serde(default)]
+    pub custom_startup_override: bool,
     #[serde(default = "default_true")]
     pub secure_dns: bool,
     #[serde(default = "default_doh_provider")]
     pub secure_dns_provider: String,
+    #[serde(default = "default_true")]
+    pub autofill_addresses: bool,
+    #[serde(default)]
+    pub saved_addresses: Vec<SavedAddress>,
+    #[serde(default)]
+    pub autofill_payments: bool,
+    #[serde(default = "default_font_size")]
+    pub font_size: u8,
+    #[serde(default)]
+    pub min_font_size: u8,
+    #[serde(default = "default_font_standard")]
+    pub font_standard: String,
+    #[serde(default = "default_font_serif")]
+    pub font_serif: String,
+    #[serde(default = "default_font_sans")]
+    pub font_sans: String,
+    #[serde(default = "default_font_mono")]
+    pub font_mono: String,
+    #[serde(default = "default_site_searches")]
+    pub site_searches: Vec<SiteSearchEntry>,
+    #[serde(default)]
+    pub https_first: bool,
+    #[serde(default)]
+    pub send_dnt: bool,
+    #[serde(default = "default_cookie_mode")]
+    pub third_party_cookies_mode: String,
+    #[serde(default)]
+    pub clear_cookies_on_exit: bool,
+    #[serde(default)]
+    pub caret_browsing: bool,
+    #[serde(default)]
+    pub show_focus_outline: bool,
+    #[serde(default)]
+    pub confirm_close_multi_tab: bool,
+    #[serde(default = "default_side_panel_tab")]
+    pub side_panel_tab: String,
+    #[serde(default)]
+    pub custom_shortcuts: HashMap<String, String>,
+}
+
+pub fn reset_settings_preserving_personal(cur: &Settings) -> Settings {
+    Settings {
+        linked_chrome_profile: cur.linked_chrome_profile.clone(),
+        auto_sync_chrome: false,
+        chrome_onboarding_done: cur.chrome_onboarding_done,
+        bookmark_folders: cur.bookmark_folders.clone(),
+        ..Settings::default()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SavedAddress {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub street: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub postal: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReadingListItem {
+    pub url: String,
+    pub title: String,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub added_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SavedTabGroup {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub color: u8,
+    #[serde(default)]
+    pub tabs: Vec<SessionTab>,
+    #[serde(default = "default_true")]
+    pub pinned_to_bar: bool,
+}
+
+pub const MAX_WORKSPACES: usize = 16;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: u8,
+    #[serde(default)]
+    pub tabs: Vec<SessionTab>,
+    #[serde(default)]
+    pub active_idx: usize,
+}
+
+pub fn sanitize_workspace_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "Workspace".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn ensure_default_workspace(list: &mut Vec<WorkspaceEntry>) -> String {
+    list.retain(|w| !w.id.trim().is_empty());
+    if list.is_empty() {
+        list.push(WorkspaceEntry {
+            id: "general".to_string(),
+            name: "General".to_string(),
+            color: 1,
+            tabs: Vec::new(),
+            active_idx: 0,
+        });
+    }
+    list[0].id.clone()
+}
+
+pub const CUSTOMIZABLE_SHORTCUTS: &[(&str, &str, &str)] = &[
+    ("new_tab", "New tab", "Ctrl+T"),
+    ("close_tab", "Close active tab", "Ctrl+W"),
+    ("reopen_tab", "Reopen closed tab", "Ctrl+Shift+T"),
+    ("find", "Find in page", "Ctrl+F"),
+    ("bookmarks_bar", "Show/hide bookmarks bar", "Ctrl+Shift+B"),
+    ("vertical_tabs", "Toggle vertical tabs", "Ctrl+Shift+S"),
+    ("command_palette", "Command palette", "Ctrl+K"),
+    ("tab_search", "Search tabs", "Ctrl+Shift+A"),
+    ("sleep_tab", "Sleep active tab", "Alt+S"),
+    ("copy_clean_link", "Copy clean link", "Ctrl+Shift+C"),
+    ("screenshot_visible", "Capture screenshot (Visible)", "Ctrl+Shift+E"),
+    ("view_source", "View page source", "Ctrl+U"),
+    ("tasks", "Task manager", "Shift+Esc"),
+];
+
+pub fn is_valid_shortcut_action(action: &str) -> bool {
+    CUSTOMIZABLE_SHORTCUTS.iter().any(|(id, _, _)| *id == action)
+}
+
+pub fn sanitize_shortcut_combo(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut main_key: Option<String> = None;
+    for part in parts {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            other => {
+                if main_key.is_some() {
+                    return None;
+                }
+                let norm = match other {
+                    "tab" => "Tab".to_string(),
+                    "esc" | "escape" => "Esc".to_string(),
+                    "del" | "delete" => "Del".to_string(),
+                    "space" | " " => "Space".to_string(),
+                    "left" | "arrowleft" => "Left".to_string(),
+                    "right" | "arrowright" => "Right".to_string(),
+                    _ if other.len() == 1 && other.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                        other.to_ascii_uppercase()
+                    }
+                    _ if other.starts_with('f')
+                        && other[1..]
+                            .parse::<u8>()
+                            .is_ok_and(|n| (1..=12).contains(&n)) =>
+                    {
+                        format!("F{}", &other[1..])
+                    }
+                    _ => return None,
+                };
+                main_key = Some(norm);
+            }
+        }
+    }
+    let key = main_key?;
+    let is_fn = key.starts_with('F') && key.len() >= 2 && key[1..].chars().all(|c| c.is_ascii_digit());
+    let is_shift_esc = shift && !ctrl && !alt && key == "Esc";
+    if !ctrl && !alt && !is_fn && !is_shift_esc {
+        return None;
+    }
+    if (ctrl && alt && key == "Del") || (alt && !ctrl && !shift && key == "F4") {
+        return None;
+    }
+    let mut out = Vec::with_capacity(4);
+    if ctrl {
+        out.push("Ctrl".to_string());
+    }
+    if alt {
+        out.push("Alt".to_string());
+    }
+    if shift {
+        out.push("Shift".to_string());
+    }
+    out.push(key);
+    Some(out.join("+"))
+}
+
+pub fn upsert_reading_list(
+    list: &mut Vec<ReadingListItem>,
+    raw_url: &str,
+    raw_title: &str,
+    added_at: u64,
+) -> bool {
+    let url = sanitize_bookmark_url(raw_url);
+    if url.is_empty() {
+        return false;
+    }
+    let clean_title = safe_title(if raw_title.trim().is_empty() {
+        &url
+    } else {
+        raw_title
+    });
+    if let Some(pos) = list.iter().position(|it| it.url == url) {
+        list[pos].title = clean_title;
+        list[pos].read = false;
+        list[pos].added_at = added_at;
+        let item = list.remove(pos);
+        list.insert(0, item);
+        return true;
+    }
+    list.insert(
+        0,
+        ReadingListItem {
+            url,
+            title: clean_title,
+            read: false,
+            added_at,
+        },
+    );
+    while list.len() > MAX_READING_LIST {
+        list.pop();
+    }
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SiteSearchEntry {
+    pub keyword: String,
+    pub name: String,
+    pub url_template: String,
+}
+
+fn default_site_searches() -> Vec<SiteSearchEntry> {
+    vec![
+        SiteSearchEntry {
+            keyword: "g".into(),
+            name: "Google".into(),
+            url_template: "https://www.google.com/search?q={}".into(),
+        },
+        SiteSearchEntry {
+            keyword: "ddg".into(),
+            name: "DuckDuckGo".into(),
+            url_template: "https://duckduckgo.com/?q={}".into(),
+        },
+        SiteSearchEntry {
+            keyword: "yt".into(),
+            name: "YouTube".into(),
+            url_template: "https://www.youtube.com/results?search_query={}".into(),
+        },
+        SiteSearchEntry {
+            keyword: "gh".into(),
+            name: "GitHub".into(),
+            url_template: "https://github.com/search?q={}".into(),
+        },
+        SiteSearchEntry {
+            keyword: "w".into(),
+            name: "Wikipedia".into(),
+            url_template: "https://en.wikipedia.org/wiki/Special:Search?search={}".into(),
+        },
+    ]
+}
+
+pub fn add_site_search_entry(
+    list: &mut Vec<SiteSearchEntry>,
+    raw_kw: &str,
+    raw_name: &str,
+    raw_url: &str,
+) -> bool {
+    let kw = sanitize_site_keyword(raw_kw);
+    let Some(tmpl) = sanitize_search_url(raw_url) else {
+        return false;
+    };
+    if kw.is_empty() {
+        return false;
+    }
+    let clean_name: String = raw_name.trim().chars().take(48).collect();
+    let name = if clean_name.is_empty() {
+        kw.to_ascii_uppercase()
+    } else {
+        clean_name
+    };
+    if let Some(ex) = list.iter_mut().find(|s| s.keyword == kw) {
+        ex.name = name;
+        ex.url_template = tmpl;
+        return true;
+    }
+    if list.len() >= MAX_SITE_SEARCHES {
+        return false;
+    }
+    list.push(SiteSearchEntry {
+        keyword: kw,
+        name,
+        url_template: tmpl,
+    });
+    true
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -309,6 +786,26 @@ impl Settings {
     }
 }
 
+pub fn clamp_zoom(z: f64) -> f64 {
+    if !z.is_finite() {
+        return 1.0;
+    }
+    (z.clamp(0.5, 2.0) * 100.0).round() / 100.0
+}
+
+pub fn normalize_zoom_host(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -318,8 +815,9 @@ impl Default for Settings {
             search_url: "https://www.google.com/search?q={}".into(),
             adblock: true,
             zoom: 1.0,
+            site_zoom: HashMap::new(),
             allowed_sites: Vec::new(),
-            restore_session: true,
+            restore_session: false,
             hardware_acceleration: true,
             password_autosave: true,
             adblock_exceptions: Vec::new(),
@@ -331,7 +829,7 @@ impl Default for Settings {
             chrome_data_synced: false,
             permissions: HashMap::new(),
             bookmark_folders: Vec::new(),
-            startup_mode: Some(StartupMode::Continue),
+            startup_mode: Some(StartupMode::NewTab),
             startup_urls: Vec::new(),
             show_home_button: true,
             downloads_location: String::new(),
@@ -340,6 +838,7 @@ impl Default for Settings {
             language: default_language(),
             send_gpc: true,
             block_third_party_trackers: true,
+            block_cookie_banners: true,
             filter_lists: Vec::new(),
             sleep_timeout_secs: default_sleep_timeout(),
             sleep_exceptions: Vec::new(),
@@ -349,8 +848,28 @@ impl Default for Settings {
             dismissed_top_sites: Vec::new(),
             ntp_shortcuts: Vec::new(),
             custom_search_override: false,
+            custom_startup_override: false,
             secure_dns: true,
             secure_dns_provider: default_doh_provider(),
+            autofill_addresses: true,
+            saved_addresses: Vec::new(),
+            autofill_payments: false,
+            font_size: default_font_size(),
+            min_font_size: 0,
+            font_standard: default_font_standard(),
+            font_serif: default_font_serif(),
+            font_sans: default_font_sans(),
+            font_mono: default_font_mono(),
+            site_searches: default_site_searches(),
+            https_first: false,
+            send_dnt: false,
+            third_party_cookies_mode: default_cookie_mode(),
+            clear_cookies_on_exit: false,
+            caret_browsing: false,
+            show_focus_outline: false,
+            confirm_close_multi_tab: false,
+            side_panel_tab: default_side_panel_tab(),
+            custom_shortcuts: HashMap::new(),
         }
     }
 }
@@ -697,12 +1216,28 @@ pub struct HistoryEntry {
     pub url: String,
     #[serde(default)]
     pub visited_at: u64,
+    #[serde(default)]
+    pub group: Option<TabGroup>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Profile {
     pub name: String,
     pub incognito: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ProfilePickerPrefs {
+    #[serde(default = "default_true")]
+    pub show_on_startup: bool,
+}
+
+impl Default for ProfilePickerPrefs {
+    fn default() -> Self {
+        Self {
+            show_on_startup: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
@@ -812,6 +1347,16 @@ pub struct SessionTab {
     pub group: Option<TabGroup>,
 }
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct ClosedGroup {
+    pub group: TabGroup,
+    pub tabs: Vec<SessionTab>,
+    #[serde(default)]
+    pub closed_at: u64,
+    #[serde(default)]
+    pub is_window: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct SessionState {
     #[serde(default)]
@@ -820,6 +1365,8 @@ pub struct SessionState {
     pub active_index: usize,
     #[serde(default)]
     pub closed: Vec<SessionTab>,
+    #[serde(default)]
+    pub closed_groups: Vec<ClosedGroup>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -1086,7 +1633,8 @@ mod tests {
         let loaded: Settings = load_json_at(&path);
         assert_eq!(loaded.theme, "dark");
         assert!((loaded.zoom - 1.25).abs() < f64::EPSILON);
-        assert!(loaded.restore_session);
+        assert!(!loaded.restore_session);
+        assert_eq!(loaded.effective_startup_mode(), StartupMode::NewTab);
         assert!(loaded.hardware_acceleration);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1159,6 +1707,7 @@ mod tests {
             title: title.into(),
             url: url.into(),
             visited_at: 0,
+            group: None,
         };
         let history = vec![
             h("Rust Chrome", "rustchrome://newtab"),
@@ -1245,6 +1794,7 @@ mod tests {
 
     #[test]
     fn startup_mode_and_settings_defaults_backward_compatible() {
+        assert_eq!(Settings::default().effective_startup_mode(), StartupMode::NewTab);
         let mut s = Settings {
             restore_session: false,
             startup_mode: None,
@@ -1255,6 +1805,12 @@ mod tests {
         assert_eq!(s.effective_startup_mode(), StartupMode::Continue);
         s.startup_mode = Some(StartupMode::Specific);
         assert_eq!(s.effective_startup_mode(), StartupMode::Specific);
+
+        let legacy_restore: Settings = serde_json::from_str(
+            r#"{"theme":"light","home":"https://www.google.com","search_url":"https://www.google.com/search?q={}","adblock":true,"zoom":1.0,"restore_session":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_restore.effective_startup_mode(), StartupMode::Continue);
 
         assert_eq!(StartupMode::parse("specific"), Some(StartupMode::Specific));
         assert_eq!(StartupMode::parse("bogus"), None);
@@ -1272,9 +1828,43 @@ mod tests {
         assert_eq!(legacy.language, "en-US");
         assert!(legacy.send_gpc);
         assert!(legacy.block_third_party_trackers);
+        assert!(legacy.block_cookie_banners);
         assert!(legacy.filter_lists.is_empty());
         assert_eq!(legacy.sleep_timeout_secs, 900);
         assert!(legacy.sleep_exceptions.is_empty());
+        assert!(legacy.site_zoom.is_empty());
+    }
+
+    #[test]
+    fn per_site_zoom_host_normalization_and_clamp() {
+        assert_eq!(normalize_zoom_host("https://GitHub.com/user/repo"), Some("github.com".into()));
+        assert_eq!(normalize_zoom_host("http://localhost:3000/test"), Some("localhost".into()));
+        assert_eq!(normalize_zoom_host("rustchrome://settings"), None);
+        assert_eq!(normalize_zoom_host("about:blank"), None);
+        assert!((clamp_zoom(0.1) - 0.5).abs() < f64::EPSILON);
+        assert!((clamp_zoom(4.5) - 2.0).abs() < f64::EPSILON);
+        assert!((clamp_zoom(f64::NAN) - 1.0).abs() < f64::EPSILON);
+        assert!((clamp_zoom(1.156) - 1.16).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn workspaces_and_custom_shortcuts_sanitize_cleanly() {
+        let mut ws = Vec::new();
+        assert_eq!(ensure_default_workspace(&mut ws), "general");
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].name, "General");
+        assert_eq!(sanitize_workspace_name("  Work \n\t Hub  "), "Work Hub");
+        assert_eq!(sanitize_workspace_name("   "), "Workspace");
+
+        assert_eq!(sanitize_shortcut_combo("ctrl + shift + t").as_deref(), Some("Ctrl+Shift+T"));
+        assert_eq!(sanitize_shortcut_combo("alt + s").as_deref(), Some("Alt+S"));
+        assert_eq!(sanitize_shortcut_combo("shift+escape").as_deref(), Some("Shift+Esc"));
+        assert_eq!(sanitize_shortcut_combo("f11").as_deref(), Some("F11"));
+        assert!(sanitize_shortcut_combo("a").is_none());
+        assert!(sanitize_shortcut_combo("Ctrl+Alt+Del").is_none());
+        assert!(sanitize_shortcut_combo("Alt+F4").is_none());
+        assert!(is_valid_shortcut_action("vertical_tabs"));
+        assert!(!is_valid_shortcut_action("evil_exec"));
     }
 
     #[test]
@@ -1354,6 +1944,23 @@ mod tests {
                     color: 3,
                 }),
             }],
+            closed_groups: vec![ClosedGroup {
+                group: TabGroup {
+                    name: "Research".into(),
+                    color: 1,
+                },
+                tabs: vec![SessionTab {
+                    url: "https://docs.rs/".into(),
+                    title: "Docs.rs".into(),
+                    pinned: false,
+                    group: Some(TabGroup {
+                        name: "Research".into(),
+                        color: 1,
+                    }),
+                }],
+                closed_at: 1234,
+                is_window: false,
+            }],
         };
         save_json_at(&path, &session);
         let loaded: SessionState = load_json_at(&path);
@@ -1364,6 +1971,9 @@ mod tests {
         assert_eq!(loaded.active_index, 1);
         assert_eq!(loaded.closed.len(), 1);
         assert_eq!(loaded.closed[0].group.as_ref().map(|g| g.name.as_str()), Some("Work"));
+        assert_eq!(loaded.closed_groups.len(), 1);
+        assert_eq!(loaded.closed_groups[0].group.name, "Research");
+        assert_eq!(loaded.closed_groups[0].tabs.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1432,8 +2042,8 @@ mod tests {
         assert_eq!(folders, vec!["Dev".to_string()]);
 
         let hist = vec![
-            HistoryEntry { title: "Google".into(), url: "https://www.google.com/".into(), visited_at: 1 },
-            HistoryEntry { title: "Rust".into(), url: "https://www.rust-lang.org/".into(), visited_at: 2 },
+            HistoryEntry { title: "Google".into(), url: "https://www.google.com/".into(), visited_at: 1, group: None },
+            HistoryEntry { title: "Rust".into(), url: "https://www.rust-lang.org/".into(), visited_at: 2, group: None },
         ];
         let filtered = top_sites_filtered(&hist, &["google.com".into()], 8);
         assert_eq!(filtered.len(), 1);
@@ -1441,14 +2051,46 @@ mod tests {
 
         let now = 10_000_000u64;
         let mut h = vec![
-            HistoryEntry { title: "Legacy".into(), url: "https://legacy.test".into(), visited_at: 0 },
-            HistoryEntry { title: "Old".into(), url: "https://old.test".into(), visited_at: now - 7200 },
-            HistoryEntry { title: "Recent".into(), url: "https://recent.test".into(), visited_at: now - 600 },
+            HistoryEntry { title: "Legacy".into(), url: "https://legacy.test".into(), visited_at: 0, group: None },
+            HistoryEntry { title: "Old".into(), url: "https://old.test".into(), visited_at: now - 7200, group: None },
+            HistoryEntry { title: "Recent".into(), url: "https://recent.test".into(), visited_at: now - 600, group: None },
         ];
         prune_history_for_range(&mut h, "hour", now);
         assert_eq!(h.len(), 2);
         assert_eq!(h[1].url, "https://old.test");
         prune_history_for_range(&mut h, "all", now);
         assert!(h.is_empty());
+
+        let mut sites = default_site_searches();
+        assert_eq!(
+            resolve_site_search_query(&sites, "@gh rust chrome").as_deref(),
+            Some("https://github.com/search?q=rust+chrome")
+        );
+        assert_eq!(resolve_site_search_query(&sites, "gh rust"), None);
+        assert!(add_site_search_entry(&mut sites, "@crates", "Crates.io", "https://crates.io/search?q=%s"));
+        assert_eq!(
+            resolve_site_search_query(&sites, "@crates wry").as_deref(),
+            Some("https://crates.io/search?q=wry")
+        );
+        assert_eq!(
+            upgrade_http_if_https_first("http://example.com/login?a=1", true),
+            "https://example.com/login?a=1"
+        );
+        assert_eq!(
+            upgrade_http_if_https_first("http://localhost:8080/test", true),
+            "http://localhost:8080/test"
+        );
+
+        let mut rl = Vec::new();
+        assert!(!upsert_reading_list(&mut rl, "javascript:alert(1)", "XSS", 1));
+        assert!(upsert_reading_list(&mut rl, "https://docs.rs", "Docs", 10));
+        assert!(upsert_reading_list(&mut rl, "https://rust-lang.org", "Rust", 20));
+        assert_eq!(rl.len(), 2);
+        assert_eq!(rl[0].title, "Rust");
+        assert!(upsert_reading_list(&mut rl, "https://docs.rs", "Docs Updated", 30));
+        assert_eq!(rl.len(), 2);
+        assert_eq!(rl[0].title, "Docs Updated");
+        assert_eq!(sanitize_side_panel_tab("bookmarks"), "bookmarks");
+        assert_eq!(sanitize_side_panel_tab("evil"), "reading");
     }
 }

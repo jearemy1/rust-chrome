@@ -5,11 +5,14 @@ use url::Url;
 use wry::http::{Request, Response, header};
 
 use crate::extensions::{ChromeProfileInfo, ExtensionRecord};
+use crate::passwords::{PasswordAudit, SavedCredential, ScannedCsvInfo, audit_passwords};
 use crate::security::{Threat, host_of, html_escape};
 use crate::storage::{
-    Bookmark, DownloadEntry, DownloadStatus, HistoryEntry, NtpShortcut, Settings, TopSite,
+    Bookmark, ClosedGroup, DownloadEntry, DownloadStatus, HistoryEntry, NtpShortcut, Profile,
+    SessionTab, Settings, TAB_GROUP_COLORS, TopSite,
 };
 use crate::theme::{THEME_PRESETS, ThemePalette, compute_palette};
+use crate::win_integration::query_default_browser_status;
 
 pub const SCHEME: &str = "rustchrome";
 pub const INTERNAL_HOST: &str = "rustchrome.localhost";
@@ -36,6 +39,9 @@ pub struct TaskTabEntry {
     pub audible: bool,
     pub loading: bool,
     pub sleeping: bool,
+    pub mem_kb: Option<u64>,
+    pub is_split: bool,
+    pub group_name: String,
 }
 
 #[derive(Clone, Default)]
@@ -48,6 +54,7 @@ pub struct ReaderArticle {
 #[derive(Default)]
 pub struct InternalState {
     pub incognito: bool,
+    pub guest: bool,
     pub history: Vec<HistoryEntry>,
     pub downloads: Vec<DownloadEntry>,
     pub bookmarks: Vec<Bookmark>,
@@ -57,6 +64,15 @@ pub struct InternalState {
     pub extensions_status: String,
     pub chrome_profiles: Vec<ChromeProfileInfo>,
     pub chrome_sync_status: String,
+    pub closed_tabs: Vec<SessionTab>,
+    pub closed_groups: Vec<ClosedGroup>,
+    pub passwords: Vec<SavedCredential>,
+    pub passwords_scan: Option<ScannedCsvInfo>,
+    pub passwords_status: String,
+    pub engine_version: String,
+    pub profiles: Vec<Profile>,
+    pub active_profile: String,
+    pub profile_picker_on_startup: bool,
     pub tasks: Vec<TaskTabEntry>,
     pub process_mem: Vec<(String, u32, u64)>,
     pub reader_article: Option<ReaderArticle>,
@@ -128,16 +144,23 @@ pub fn handle_protocol_request(
         let guard = state.lock().ok();
         let pal = guard
             .as_ref()
-            .map(|s| compute_palette(&s.settings.theme, &s.settings.theme_color, s.incognito))
+            .map(|s| {
+                if s.guest {
+                    compute_palette("light", "default", false)
+                } else {
+                    compute_palette(&s.settings.theme, &s.settings.theme_color, s.incognito)
+                }
+            })
             .unwrap_or_else(|| compute_palette("light", "default", false));
 
         match route.as_str() {
             "newtab" | "" => {
-                let (inco, st, profs, sites) = guard
+                let (inco, gst, st, profs, sites) = guard
                     .as_ref()
                     .map(|s| {
                         (
                             s.incognito,
+                            s.guest,
                             s.settings.clone(),
                             s.chrome_profiles.clone(),
                             crate::storage::top_sites_filtered(
@@ -147,16 +170,24 @@ pub fn handle_protocol_request(
                             ),
                         )
                     })
-                    .unwrap_or_else(|| (false, Settings::default(), Vec::new(), Vec::new()));
-                start_html(inco, &st, &profs, &sites, &pal)
+                    .unwrap_or_else(|| (false, false, Settings::default(), Vec::new(), Vec::new()));
+                start_html(inco, gst, &st, &profs, &sites, &pal)
             }
             "reader" => {
                 let art = guard.and_then(|s| s.reader_article.clone());
                 reader_html(art.as_ref(), &pal)
             }
             "history" => {
-                let entries = guard.map(|s| s.history.clone()).unwrap_or_default();
-                history_html(&entries, &pal)
+                let (entries, ctabs, cgroups) = guard
+                    .map(|s| {
+                        (
+                            s.history.clone(),
+                            s.closed_tabs.clone(),
+                            s.closed_groups.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                history_html(&entries, &ctabs, &cgroups, &pal)
             }
             "downloads" => {
                 let entries = guard.map(|s| s.downloads.clone()).unwrap_or_default();
@@ -168,8 +199,21 @@ pub fn handle_protocol_request(
                     .unwrap_or_default();
                 bookmarks_html(&entries, &folders, &pal)
             }
+            "passwords" => {
+                let (creds, inco, scan, status) = guard
+                    .map(|s| {
+                        (
+                            s.passwords.clone(),
+                            s.incognito,
+                            s.passwords_scan.clone(),
+                            s.passwords_status.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                passwords_html(&creds, inco, scan.as_ref(), &status, &pal)
+            }
             "settings" => {
-                let (st, inco, env_hw, profs, sync_st) = guard
+                let (st, inco, env_hw, profs, sync_st, eng_ver, pws, exts) = guard
                     .map(|s| {
                         (
                             s.settings.clone(),
@@ -177,10 +221,25 @@ pub fn handle_protocol_request(
                             s.env_hw_accel,
                             s.chrome_profiles.clone(),
                             s.chrome_sync_status.clone(),
+                            s.engine_version.clone(),
+                            s.passwords.clone(),
+                            s.extensions.clone(),
                         )
                     })
-                    .unwrap_or_else(|| (Settings::default(), false, true, Vec::new(), String::new()));
-                settings_html(&st, inco, env_hw, &profs, &sync_st, &pal)
+                    .unwrap_or_else(|| {
+                        (
+                            Settings::default(),
+                            false,
+                            true,
+                            Vec::new(),
+                            String::new(),
+                            String::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    });
+                let safety = compute_safety_check(&st, &pws, &exts, &eng_ver);
+                settings_html(&st, inco, env_hw, &profs, &sync_st, &safety, &pal)
             }
             "extensions" => {
                 let (exts, profs, inco, status) = guard
@@ -202,7 +261,22 @@ pub fn handle_protocol_request(
                 tasks_html(&tasks, &exts, &procs, &pal)
             }
             "help" => help_html(&pal),
-            "shortcuts" => shortcuts_html(&pal),
+            "shortcuts" => {
+                let st = guard.map(|s| s.settings.clone()).unwrap_or_default();
+                shortcuts_html(&st, &pal)
+            }
+            "profile-picker" => {
+                let (profs, active_prof, show_startup) = guard
+                    .map(|s| {
+                        (
+                            s.profiles.clone(),
+                            s.active_profile.clone(),
+                            s.profile_picker_on_startup,
+                        )
+                    })
+                    .unwrap_or_else(|| (vec![Profile::default()], "Profile".into(), true));
+                profile_picker_html(&profs, &active_prof, show_startup, &pal)
+            }
             "warning" => {
                 let token = query_param(&query, "token").unwrap_or_default();
                 if let Some(entry) = guard.and_then(|s| s.warnings.get(&token).cloned()) {
@@ -431,11 +505,19 @@ pub fn warning_html(url: &str, t: &Threat, token: &str, pal: &ThemePalette) -> S
     )
 }
 
-pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
+pub fn history_html(
+    entries: &[HistoryEntry],
+    closed_tabs: &[SessionTab],
+    closed_groups: &[ClosedGroup],
+    pal: &ThemePalette,
+) -> String {
     let vars = pal.css_vars();
     let now = crate::storage::unix_now_secs();
     let mut bucket_names: Vec<String> = Vec::new();
     let mut bucket_rows: Vec<String> = Vec::new();
+    let mut grp_keys: Vec<(String, u8)> = Vec::new();
+    let mut grp_rows: Vec<String> = Vec::new();
+    let mut grp_counts: Vec<usize> = Vec::new();
     for (idx, e) in entries.iter().enumerate().rev() {
         let day = crate::storage::history_day_bucket(e.visited_at, now);
         let title_raw = if e.title.trim().is_empty() {
@@ -452,6 +534,22 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
         } else {
             "&middot;".to_string()
         };
+        let grp_badge = if let Some(g) = &e.group {
+            let (_, hex) = TAB_GROUP_COLORS[g.color as usize % TAB_GROUP_COLORS.len()];
+            let gname = html_escape(if g.name.trim().is_empty() { "Group" } else { &g.name });
+            format!("<span class=\"g-pill\"><span class=\"g-dot\" style=\"background:{hex}\"></span>{gname}</span>")
+        } else {
+            String::new()
+        };
+        let row_html = format!(
+            "<div class=\"row\" data-idx=\"{idx}\" data-ts=\"{ts}\" data-day=\"{day_esc}\" data-u=\"{url}\" data-q=\"{title} {url}\">\
+             <span class=\"tm\" data-ts=\"{ts}\">{time_str}</span>\
+             <span class=\"h-ic\">{SVG_GLOBE}</span>\
+             <span class=\"grow\"><div class=\"t-line\"><span class=\"t\">{title}</span>{grp_badge}</div><div class=\"u\">{url}</div></span>\
+             <button class=\"btn act-del\" data-hdel=\"{idx}\" title=\"Delete\">Delete</button>\
+             </div>",
+            ts = e.visited_at
+        );
         let pos = match bucket_names.iter().position(|d| d == &day) {
             Some(p) => p,
             None => {
@@ -460,15 +558,22 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
                 bucket_names.len() - 1
             }
         };
-        bucket_rows[pos].push_str(&format!(
-            "<div class=\"row\" data-idx=\"{idx}\" data-ts=\"{ts}\" data-day=\"{day_esc}\" data-u=\"{url}\" data-q=\"{title} {url}\">\
-             <span class=\"tm\" data-ts=\"{ts}\">{time_str}</span>\
-             <span class=\"h-ic\">{SVG_GLOBE}</span>\
-             <span class=\"grow\"><div class=\"t\">{title}</div><div class=\"u\">{url}</div></span>\
-             <button class=\"btn act-del\" data-hdel=\"{idx}\" title=\"Delete\">Delete</button>\
-             </div>",
-            ts = e.visited_at
-        ));
+        bucket_rows[pos].push_str(&row_html);
+
+        if let Some(g) = &e.group {
+            let key = (g.name.clone(), g.color % TAB_GROUP_COLORS.len() as u8);
+            let gpos = match grp_keys.iter().position(|k| k == &key) {
+                Some(p) => p,
+                None => {
+                    grp_keys.push(key);
+                    grp_rows.push(String::new());
+                    grp_counts.push(0);
+                    grp_keys.len() - 1
+                }
+            };
+            grp_counts[gpos] += 1;
+            grp_rows[gpos].push_str(&row_html);
+        }
     }
     let mut sections = String::new();
     for (day, rows) in bucket_names.iter().zip(bucket_rows.iter()) {
@@ -482,7 +587,77 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
              <div class=\"day-list\">{rows}</div></section>"
         ));
     }
+    let mut group_sections = String::new();
+    for ((gname, gcolor), (rows, cnt)) in grp_keys.iter().zip(grp_rows.iter().zip(grp_counts.iter())) {
+        let (_, hex) = TAB_GROUP_COLORS[*gcolor as usize % TAB_GROUP_COLORS.len()];
+        let raw_label = if gname.trim().is_empty() { "Unnamed group" } else { gname.as_str() };
+        let label = html_escape(raw_label);
+        let gname_attr = html_escape(gname);
+        group_sections.push_str(&format!(
+            "<section class=\"day-grp h-grp-card\" data-gname=\"{label}\">\
+             <div class=\"day-head\">\
+               <div class=\"g-head-title\"><span class=\"g-dot lg\" style=\"background:{hex}\"></span><h2>{label}</h2><span class=\"sub\">{cnt} visits</span></div>\
+               <button class=\"btn pri\" data-open-hist-grp=\"{gname_attr}\" data-open-hist-col=\"{gcolor}\">Open group</button>\
+             </div>\
+             <div class=\"day-list\">{rows}</div></section>"
+        ));
+    }
+    let mut recent_html = String::new();
+    for (ui_idx, cg) in closed_groups.iter().rev().take(6).enumerate() {
+        let (_, hex) = TAB_GROUP_COLORS[cg.group.color as usize % TAB_GROUP_COLORS.len()];
+        let label = if cg.group.name.trim().is_empty() {
+            if cg.is_window { "Closed window".to_string() } else { "Closed group".to_string() }
+        } else {
+            cg.group.name.clone()
+        };
+        let label_esc = html_escape(&label);
+        let preview: Vec<String> = cg
+            .tabs
+            .iter()
+            .take(3)
+            .map(|t| html_escape(if t.title.trim().is_empty() { &t.url } else { &t.title }))
+            .collect();
+        let preview_str = preview.join(" &middot; ");
+        let btn_lbl = if cg.is_window { "Restore window" } else { "Restore group" };
+        let tab_cnt = cg.tabs.len();
+        recent_html.push_str(&format!(
+            "<div class=\"rc-row\" data-rc-q=\"{label_esc} {preview_str}\">\
+               <span class=\"g-dot lg\" style=\"background:{hex}\"></span>\
+               <span class=\"grow\"><div class=\"t\">{label_esc} <span class=\"sub\">({tab_cnt} tabs)</span></div><div class=\"u\">{preview_str}</div></span>\
+               <button class=\"btn pri\" data-rc-grp=\"{ui_idx}\">{btn_lbl}</button>\
+             </div>"
+        ));
+    }
+    for (ui_idx, ct) in closed_tabs.iter().rev().take(6).enumerate() {
+        let t_esc = html_escape(if ct.title.trim().is_empty() { &ct.url } else { &ct.title });
+        let u_esc = html_escape(&ct.url);
+        let grp_pill = if let Some(g) = &ct.group {
+            let (_, hex) = TAB_GROUP_COLORS[g.color as usize % TAB_GROUP_COLORS.len()];
+            let gn = html_escape(if g.name.trim().is_empty() { "Group" } else { &g.name });
+            format!("<span class=\"g-pill\"><span class=\"g-dot\" style=\"background:{hex}\"></span>{gn}</span>")
+        } else {
+            String::new()
+        };
+        recent_html.push_str(&format!(
+            "<div class=\"rc-row\" data-rc-q=\"{t_esc} {u_esc}\">\
+               <span class=\"h-ic\">{SVG_GLOBE}</span>\
+               <span class=\"grow\"><div class=\"t-line\"><span class=\"t\">{t_esc}</span>{grp_pill}</div><div class=\"u\">{u_esc}</div></span>\
+               <button class=\"btn\" data-rc-tab=\"{ui_idx}\">Restore</button>\
+             </div>"
+        ));
+    }
+    let recent_card = if recent_html.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<section class=\"day-grp\" id=\"h-recent\">\
+               <div class=\"day-head\"><h2>Recently closed (Tabs &amp; Groups)</h2><span class=\"sub\">Ctrl+Shift+T</span></div>\
+               <div class=\"day-list\">{recent_html}</div>\
+             </section>"
+        )
+    };
     let empty_cls = if entries.is_empty() { "" } else { " hidden" };
+    let grp_empty_cls = if group_sections.is_empty() { "" } else { " hidden" };
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>History</title><style>
@@ -493,6 +668,9 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
   h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
   .sub {{ color:var(--fg2); font-size:12px; }}
   .tools {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .seg {{ display:inline-flex; gap:3px; padding:3px; background:var(--omni); border:1px solid var(--bord); border-radius:20px; }}
+  .seg-btn {{ border:0; background:transparent; color:var(--fg2); border-radius:16px; padding:5px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; }}
+  .seg-btn.on {{ background:var(--accent); color:var(--accent-fg); font-weight:600; }}
   .search-box {{ position:relative; display:inline-flex; align-items:center; }}
   .search-box svg {{ position:absolute; left:12px; color:var(--fg2); pointer-events:none; }}
   .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px 0 34px; font:13px system-ui,sans-serif; outline:none; }}
@@ -500,16 +678,23 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
   .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px; padding:6px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; transition:background-color .12s ease; }}
   .btn:hover:not(:disabled) {{ background:var(--hover); }}
   .btn:disabled {{ opacity:.4; cursor:default; }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
   .btn.danger {{ color:var(--danger); border-color:var(--bord); }}
   .btn.danger:hover {{ background:var(--danger-soft); border-color:var(--danger); }}
   select.btn {{ background:var(--card); color:var(--fg); }}
-  .wrap {{ max-width:800px; margin:0 auto; padding:20px 24px 48px; display:flex; flex-direction:column; gap:16px; }}
+  .wrap {{ max-width:840px; margin:0 auto; padding:20px 24px 48px; display:flex; flex-direction:column; gap:16px; }}
   .day-grp {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; overflow:hidden; }}
-  .day-head {{ display:flex; align-items:center; justify-content:space-between; padding:12px 18px; border-bottom:1px solid var(--bord); }}
+  .day-head {{ display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 18px; border-bottom:1px solid var(--bord); }}
   .day-head h2 {{ margin:0; font-size:14px; font-weight:600; color:var(--fg); }}
-  .row {{ display:flex; gap:12px; align-items:center; padding:10px 18px; cursor:pointer; border-bottom:1px solid var(--bord); transition:background-color .1s ease; }}
-  .row:last-child {{ border-bottom:0; }}
-  .row:hover {{ background:var(--hover); }}
+  .g-head-title {{ display:flex; align-items:center; gap:9px; }}
+  .g-pill {{ display:inline-flex; align-items:center; gap:5px; padding:1px 8px; border-radius:999px; background:var(--omni); border:1px solid var(--bord); font-size:11px; color:var(--fg2); flex:0 0 auto; }}
+  .g-dot {{ width:8px; height:8px; border-radius:50%; flex:0 0 auto; display:inline-block; }}
+  .g-dot.lg {{ width:11px; height:11px; }}
+  .t-line {{ display:flex; align-items:center; gap:8px; overflow:hidden; }}
+  .row, .rc-row {{ display:flex; gap:12px; align-items:center; padding:10px 18px; border-bottom:1px solid var(--bord); transition:background-color .1s ease; }}
+  .row {{ cursor:pointer; }}
+  .row:last-child, .rc-row:last-child {{ border-bottom:0; }}
+  .row:hover, .rc-row:hover {{ background:var(--hover); }}
   .tm {{ color:var(--fg2); font-size:12px; font-variant-numeric:tabular-nums; width:42px; flex:0 0 auto; }}
   .h-ic {{ width:26px; height:26px; border-radius:7px; background:var(--omni); color:var(--fg2); display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; }}
   .grow {{ flex:1 1 auto; overflow:hidden; }}
@@ -526,6 +711,10 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
   <header>
     <div><h1>History</h1><div class="sub">{n} entries &middot; Ctrl+H</div></div>
     <div class="tools">
+      <div class="seg" role="tablist">
+        <button class="seg-btn on" id="h-tab-date">By date</button>
+        <button class="seg-btn" id="h-tab-group">By group</button>
+      </div>
       <div class="search-box">{SVG_SEARCH}<input class="search" id="h-search" placeholder="Search history"></div>
       <select class="btn" id="h-sort">
         <option value="newest">Newest first</option>
@@ -535,22 +724,36 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
     </div>
   </header>
   <div class="wrap" id="h-wrap">
-    <div class="empty{empty_cls}" id="h-empty">Empty</div>
-    <div id="h-sections">{sections}</div>
-    <div class="pager" id="h-pager">
-      <button class="btn" id="h-prev">Previous</button>
-      <span class="sub" id="h-page-info"></span>
-      <button class="btn" id="h-next">Next</button>
+    {recent_card}
+    <div id="h-date-pane">
+      <div class="empty{empty_cls}" id="h-empty">Empty</div>
+      <div id="h-sections">{sections}</div>
+      <div class="pager" id="h-pager">
+        <button class="btn" id="h-prev">Previous</button>
+        <span class="sub" id="h-page-info"></span>
+        <button class="btn" id="h-next">Next</button>
+      </div>
+    </div>
+    <div id="h-group-pane" class="hidden">
+      <div class="empty{grp_empty_cls}" id="h-grp-empty">No grouped browsing history yet &mdash; assign tabs to a Tab Group to track history by group.</div>
+      <div id="h-groups" style="display:flex;flex-direction:column;gap:16px;">{group_sections}</div>
     </div>
   </div>
 <script>
   const post = (o) => window.ipc.postMessage(JSON.stringify(o));
   const PAGE_SIZE = 50;
   let page = 0;
+  let viewMode = 'date';
   const searchEl = document.getElementById('h-search');
   const sortEl = document.getElementById('h-sort');
   const secHost = document.getElementById('h-sections');
+  const grpHost = document.getElementById('h-groups');
+  const datePane = document.getElementById('h-date-pane');
+  const grpPane = document.getElementById('h-group-pane');
+  const tabDate = document.getElementById('h-tab-date');
+  const tabGroup = document.getElementById('h-tab-group');
   const emptyEl = document.getElementById('h-empty');
+  const grpEmptyEl = document.getElementById('h-grp-empty');
   const prevBtn = document.getElementById('h-prev');
   const nextBtn = document.getElementById('h-next');
   const pageInfo = document.getElementById('h-page-info');
@@ -616,25 +819,64 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
   }})();
   function applyHistoryView() {{
     const q = (searchEl.value || '').trim().toLowerCase();
-    const allRows = Array.from(secHost.querySelectorAll('.row[data-u]'));
-    const matched = allRows.filter(r => !q || (r.getAttribute('data-q') || '').toLowerCase().includes(q));
-    const pages = Math.max(1, Math.ceil(matched.length / PAGE_SIZE));
-    if (page >= pages) page = pages - 1;
-    if (page < 0) page = 0;
-    const start = page * PAGE_SIZE;
-    const end = start + PAGE_SIZE;
-    const visibleSet = new Set(matched.slice(start, end));
-    allRows.forEach(r => r.classList.toggle('hidden', !visibleSet.has(r)));
-    secHost.querySelectorAll('.day-grp').forEach(sec => {{
-      const any = Array.from(sec.querySelectorAll('.row[data-u]')).some(r => !r.classList.contains('hidden'));
-      sec.classList.toggle('hidden', !any);
-    }});
-    emptyEl.classList.toggle('hidden', matched.length > 0);
-    prevBtn.disabled = page <= 0;
-    nextBtn.disabled = page + 1 >= pages;
-    pageInfo.textContent = matched.length ? ('Page ' + (page + 1) + ' of ' + pages) : '';
-    document.getElementById('h-pager').classList.toggle('hidden', matched.length <= PAGE_SIZE);
+    const recentSec = document.getElementById('h-recent');
+    if (recentSec) {{
+      const rcRows = Array.from(recentSec.querySelectorAll('.rc-row'));
+      let rcAny = false;
+      rcRows.forEach(r => {{
+        const show = !q || (r.getAttribute('data-rc-q') || '').toLowerCase().includes(q);
+        r.classList.toggle('hidden', !show);
+        if (show) rcAny = true;
+      }});
+      recentSec.classList.toggle('hidden', viewMode !== 'date' || !rcAny);
+    }}
+    if (viewMode === 'date') {{
+      const allRows = Array.from(secHost.querySelectorAll('.row[data-u]'));
+      const matched = allRows.filter(r => !q || (r.getAttribute('data-q') || '').toLowerCase().includes(q));
+      const pages = Math.max(1, Math.ceil(matched.length / PAGE_SIZE));
+      if (page >= pages) page = pages - 1;
+      if (page < 0) page = 0;
+      const start = page * PAGE_SIZE;
+      const end = start + PAGE_SIZE;
+      const visibleSet = new Set(matched.slice(start, end));
+      allRows.forEach(r => r.classList.toggle('hidden', !visibleSet.has(r)));
+      secHost.querySelectorAll('.day-grp').forEach(sec => {{
+        const any = Array.from(sec.querySelectorAll('.row[data-u]')).some(r => !r.classList.contains('hidden'));
+        sec.classList.toggle('hidden', !any);
+      }});
+      emptyEl.classList.toggle('hidden', matched.length > 0);
+      prevBtn.disabled = page <= 0;
+      nextBtn.disabled = page + 1 >= pages;
+      pageInfo.textContent = matched.length ? ('Page ' + (page + 1) + ' of ' + pages) : '';
+      document.getElementById('h-pager').classList.toggle('hidden', matched.length <= PAGE_SIZE);
+    }} else {{
+      const cards = Array.from(grpHost.querySelectorAll('.h-grp-card'));
+      let anyCard = false;
+      cards.forEach(card => {{
+        const gmatch = q && (card.getAttribute('data-gname') || '').toLowerCase().includes(q);
+        let anyRow = false;
+        card.querySelectorAll('.row[data-u]').forEach(r => {{
+          const show = !q || gmatch || (r.getAttribute('data-q') || '').toLowerCase().includes(q);
+          r.classList.toggle('hidden', !show);
+          if (show) anyRow = true;
+        }});
+        card.classList.toggle('hidden', !anyRow);
+        if (anyRow) anyCard = true;
+      }});
+      grpEmptyEl.classList.toggle('hidden', anyCard);
+    }}
   }}
+  function setView(m) {{
+    viewMode = m;
+    tabDate.classList.toggle('on', m === 'date');
+    tabGroup.classList.toggle('on', m === 'group');
+    datePane.classList.toggle('hidden', m !== 'date');
+    grpPane.classList.toggle('hidden', m !== 'group');
+    sortEl.classList.toggle('hidden', m !== 'date');
+    applyHistoryView();
+  }}
+  tabDate.onclick = () => setView('date');
+  tabGroup.onclick = () => setView('group');
   function reverseDomOrder() {{
     const grps = Array.from(secHost.querySelectorAll('.day-grp')).reverse();
     grps.forEach(g => {{
@@ -648,13 +890,13 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
   prevBtn.onclick = () => {{ if (page > 0) {{ page--; applyHistoryView(); window.scrollTo(0, 0); }} }};
   nextBtn.onclick = () => {{ page++; applyHistoryView(); window.scrollTo(0, 0); }};
   document.getElementById('h-clear').onclick = () => post({{ c: 'cleardata' }});
-  secHost.querySelectorAll('.row[data-u]').forEach(r => {{
+  document.querySelectorAll('.row[data-u]').forEach(r => {{
     r.onclick = (e) => {{
       if (e.target.hasAttribute('data-hdel')) return;
       post({{ c: 'nav', u: r.getAttribute('data-u') }});
     }};
   }});
-  secHost.querySelectorAll('[data-hdel]').forEach(b => {{
+  document.querySelectorAll('[data-hdel]').forEach(b => {{
     b.onclick = (e) => {{
       e.stopPropagation();
       const row = b.closest('.row[data-u]');
@@ -668,6 +910,19 @@ pub fn history_html(entries: &[HistoryEntry], pal: &ThemePalette) -> String {
   }});
   secHost.querySelectorAll('[data-day-del]').forEach(b => {{
     b.onclick = (e) => {{ e.stopPropagation(); post({{ c: 'history_delete_day', s: b.getAttribute('data-day-del'), tz: tzOffsetSecs }}); }};
+  }});
+  document.querySelectorAll('[data-rc-grp]').forEach(b => {{
+    b.onclick = () => post({{ c: 'reopen_closed_group', i: +b.getAttribute('data-rc-grp') }});
+  }});
+  document.querySelectorAll('[data-rc-tab]').forEach(b => {{
+    b.onclick = () => post({{ c: 'reopen_closed_at', i: +b.getAttribute('data-rc-tab') }});
+  }});
+  document.querySelectorAll('[data-open-hist-grp]').forEach(b => {{
+    b.onclick = () => post({{
+      c: 'open_history_group',
+      name: b.getAttribute('data-open-hist-grp') || '',
+      color: +(b.getAttribute('data-open-hist-col') || 0)
+    }});
   }});
   applyHistoryView();
 </script>
@@ -1336,12 +1591,61 @@ pub fn error_html(url: &str, reason: &str, pal: &ThemePalette) -> String {
     )
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SafetyCheckReport {
+    pub pw_audit: PasswordAudit,
+    pub protections_ok: bool,
+    pub protections_detail: String,
+    pub heavy_ext_count: usize,
+    pub engine_ok: bool,
+    pub engine_version: String,
+}
+
+pub fn compute_safety_check(
+    s: &Settings,
+    creds: &[SavedCredential],
+    exts: &[ExtensionRecord],
+    engine_version: &str,
+) -> SafetyCheckReport {
+    let pw_audit = audit_passwords(creds);
+    let mut missing = Vec::new();
+    if !s.adblock {
+        missing.push("Privacy Shield");
+    }
+    if !s.secure_dns {
+        missing.push("Secure DNS");
+    }
+    if !s.https_first {
+        missing.push("HTTPS-First Mode");
+    }
+    let protections_ok = missing.is_empty();
+    let protections_detail = if protections_ok {
+        "Privacy Shield, Secure DNS, and HTTPS-First Mode are active".into()
+    } else {
+        format!("Recommended protections off: {}", missing.join(", "))
+    };
+    let heavy_ext_count = exts
+        .iter()
+        .filter(|e| e.enabled && e.ram_impact == "all_sites")
+        .count();
+    let engine_ok = !engine_version.trim().is_empty();
+    SafetyCheckReport {
+        pw_audit,
+        protections_ok,
+        protections_detail,
+        heavy_ext_count,
+        engine_ok,
+        engine_version: engine_version.trim().to_string(),
+    }
+}
+
 pub fn settings_html(
     s: &Settings,
     incognito: bool,
     env_hw_accel: bool,
     chrome_profiles: &[ChromeProfileInfo],
     sync_status: &str,
+    safety: &SafetyCheckReport,
     pal: &ThemePalette,
 ) -> String {
     let vars = pal.css_vars();
@@ -1364,11 +1668,144 @@ pub fn settings_html(
         ""
     };
     let gpc_checked = if s.send_gpc { "checked" } else { "" };
+    let dnt_checked = if s.send_dnt { "checked" } else { "" };
+    let https_first_checked = if s.https_first { "checked" } else { "" };
+    let clear_exit_checked = if s.clear_cookies_on_exit { "checked" } else { "" };
+    let addr_checked = if s.autofill_addresses { "checked" } else { "" };
+    let pay_checked = if s.autofill_payments { "checked" } else { "" };
+    let caret_checked = if s.caret_browsing { "checked" } else { "" };
+    let focus_checked = if s.show_focus_outline { "checked" } else { "" };
+    let confirm_close_checked = if s.confirm_close_multi_tab { "checked" } else { "" };
+    let def_status = query_default_browser_status();
+    let default_browser_row = if def_status.is_default() {
+        r#"<div class="row"><div><div class="sc-ok">rust-chrome is your default browser</div><div class="muted">Registered for HTTP and HTTPS links in Windows Default Apps</div></div><button class="btn" id="s-default-apps">Open Default Apps</button></div>"#.to_string()
+    } else if def_status.registered {
+        r#"<div class="row"><div><div>Make rust-chrome the default browser</div><div class="muted">Registered for HTTP/HTTPS in Windows &mdash; click Open Default Apps to finish switching</div></div><div style="display:flex;gap:8px;"><button class="btn" id="s-register-default">Refresh registration</button><button class="btn pri" id="s-default-apps">Open Default Apps</button></div></div>"#.to_string()
+    } else {
+        r#"<div class="row"><div><div>Make rust-chrome the default browser</div><div class="muted">Register HTTP/HTTPS protocol handler and open Windows Default Apps</div></div><div style="display:flex;gap:8px;"><button class="btn pri" id="s-register-default">Make default</button><button class="btn" id="s-default-apps">Open Default Apps</button></div></div>"#.to_string()
+    };
+    let eng_ver_esc = html_escape(if safety.engine_version.trim().is_empty() {
+        "Microsoft Edge WebView2 (Chromium)"
+    } else {
+        &safety.engine_version
+    });
+    let safety_eng_badge = if safety.engine_ok {
+        format!("<span class=\"sc-ok\">&#10003; Up to date</span> <span class=\"muted\">{eng_ver_esc}</span>")
+    } else {
+        "<span class=\"sc-warn\">WebView2 runtime initializing</span>".into()
+    };
+    let pw_issues = safety.pw_audit.weak_count + safety.pw_audit.reused_count;
+    let safety_pw_badge = if safety.pw_audit.total == 0 {
+        "<span class=\"sc-ok\">&#10003; No saved passwords to review</span>".into()
+    } else if pw_issues == 0 {
+        format!(
+            "<span class=\"sc-ok\">&#10003; No weak or reused passwords ({} checked)</span>",
+            safety.pw_audit.total
+        )
+    } else {
+        format!(
+            "<span class=\"sc-warn\">! {} weak, {} reused password(s) across {} saved</span>",
+            safety.pw_audit.weak_count, safety.pw_audit.reused_count, safety.pw_audit.total
+        )
+    };
+    let safety_prot_badge = if safety.protections_ok {
+        format!(
+            "<span class=\"sc-ok\">&#10003; {}</span>",
+            html_escape(&safety.protections_detail)
+        )
+    } else {
+        format!(
+            "<span class=\"sc-warn\">! {}</span>",
+            html_escape(&safety.protections_detail)
+        )
+    };
+    let safety_prot_btn = if safety.protections_ok {
+        String::new()
+    } else {
+        "<button class=\"btn pri\" id=\"s-safety-fix\">Turn on protections</button>".into()
+    };
+    let safety_ext_badge = if safety.heavy_ext_count == 0 {
+        "<span class=\"sc-ok\">&#10003; No broad-access (all sites) extensions active</span>".into()
+    } else {
+        format!(
+            "<span class=\"sc-warn\">! {} enabled extension(s) can read site data on all websites</span>",
+            safety.heavy_ext_count
+        )
+    };
     let tp_checked = if s.block_third_party_trackers {
         "checked"
     } else {
         ""
     };
+    let cookie_banner_checked = if s.block_cookie_banners {
+        "checked"
+    } else {
+        ""
+    };
+    let mut cookie_opts = String::new();
+    let cur_cookie = crate::storage::sanitize_cookie_mode(&s.third_party_cookies_mode);
+    for (id, label) in [
+        ("allow", "Allow third-party cookies"),
+        ("block_incognito", "Block third-party cookies in Incognito"),
+        ("block_all", "Block third-party cookies"),
+    ] {
+        let sel = if cur_cookie == id { " selected" } else { "" };
+        cookie_opts.push_str(&format!("<option value=\"{id}\"{sel}>{label}</option>"));
+    }
+    let font_opts_fn = |cur: &str, list: &[&str]| -> String {
+        let mut out = String::new();
+        for f in list {
+            let sel = if cur.eq_ignore_ascii_case(f) { " selected" } else { "" };
+            let f_esc = html_escape(f);
+            out.push_str(&format!("<option value=\"{f_esc}\"{sel}>{f_esc}</option>"));
+        }
+        out
+    };
+    let f_std_opts = font_opts_fn(&s.font_standard, &["Segoe UI", "Arial", "Roboto", "Verdana", "Calibri", "Tahoma"]);
+    let f_ser_opts = font_opts_fn(&s.font_serif, &["Times New Roman", "Georgia", "Cambria", "Garamond"]);
+    let f_san_opts = font_opts_fn(&s.font_sans, &["Arial", "Segoe UI", "Roboto", "Helvetica", "Verdana"]);
+    let f_mon_opts = font_opts_fn(&s.font_mono, &["Consolas", "Cascadia Mono", "Courier New", "Lucida Console"]);
+    let mut f_size_opts = String::new();
+    for sz in [12u8, 14, 16, 18, 20, 24] {
+        let sel = if s.font_size == sz { " selected" } else { "" };
+        f_size_opts.push_str(&format!("<option value=\"{sz}\"{sel}>{sz}px</option>"));
+    }
+    let mut f_min_opts = String::new();
+    for sz in [0u8, 10, 12, 14, 16, 18] {
+        let sel = if s.min_font_size == sz { " selected" } else { "" };
+        let lbl = if sz == 0 { "None".to_string() } else { format!("{sz}px") };
+        f_min_opts.push_str(&format!("<option value=\"{sz}\"{sel}>{lbl}</option>"));
+    }
+    let mut addr_rows = String::new();
+    for a in &s.saved_addresses {
+        let nm = html_escape(&a.name);
+        let det = html_escape(&format!(
+            "{}{}{}{}",
+            a.street,
+            if a.city.is_empty() { "" } else { ", " },
+            a.city,
+            if a.email.is_empty() { String::new() } else { format!(" · {}", a.email) }
+        ));
+        addr_rows.push_str(&format!(
+            "<div class=\"ex-row\"><span><b>{nm}</b> <span class=\"muted\">{det}</span></span><button class=\"btn\" data-rm-addr=\"{}\">Remove</button></div>",
+            a.id
+        ));
+    }
+    if addr_rows.is_empty() {
+        addr_rows = "<div class=\"muted\">No saved addresses yet.</div>".into();
+    }
+    let mut site_search_rows = String::new();
+    for ss in &s.site_searches {
+        let kw = html_escape(&ss.keyword);
+        let nm = html_escape(&ss.name);
+        let tmpl = html_escape(&ss.url_template);
+        site_search_rows.push_str(&format!(
+            "<div class=\"ex-row\"><span><b>@{kw}</b> &middot; {nm} <span class=\"muted\">({tmpl})</span></span><button class=\"btn\" data-rm-ss=\"{kw}\">Remove</button></div>"
+        ));
+    }
+    if site_search_rows.is_empty() {
+        site_search_rows = "<div class=\"muted\">No site search shortcuts yet.</div>".into();
+    }
     let doh_checked = if s.secure_dns { "checked" } else { "" };
     let mut doh_opts = String::new();
     let cur_doh = crate::storage::sanitize_doh_provider(&s.secure_dns_provider);
@@ -1461,6 +1898,25 @@ pub fn settings_html(
         };
         zoom_opts.push_str(&format!("<option value=\"{val}\"{sel}>{pct}%</option>"));
     }
+    let mut site_zoom_rows = String::new();
+    if !s.site_zoom.is_empty() {
+        let mut entries: Vec<(&String, &f64)> = s.site_zoom.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (host, z) in entries {
+            let h_esc = html_escape(host);
+            let pct = (z * 100.0).round() as i32;
+            site_zoom_rows.push_str(&format!(
+                "<div class=\"ex-row\"><span><code>{h_esc}</code> &middot; {pct}%</span><button class=\"btn\" data-rm-zoom=\"{h_esc}\">Reset</button></div>"
+            ));
+        }
+    }
+    let site_zoom_block = if site_zoom_rows.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<div style=\"padding-top:8px;border-top:1px solid var(--bord);display:flex;flex-direction:column;gap:6px;\"><div><strong>Customized site zoom</strong></div>{site_zoom_rows}</div>"
+        )
+    };
     let mut lang_opts = String::new();
     for (code, label) in [
         ("en-US", "English (United States)"),
@@ -1646,6 +2102,8 @@ pub fn settings_html(
   .linked-box {{ display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; background:var(--accent-soft); color:var(--accent); padding:11px 14px; border-radius:12px; font-size:12.5px; }}
   .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:10px; font-size:12px; }}
   .note {{ background:var(--warn-bg); color:var(--warn-fg); padding:10px 14px; border-radius:10px; font-size:12px; }}
+  .sc-ok {{ color:#137333; font-weight:600; font-size:12.5px; }}
+  .sc-warn {{ color:var(--warn-fg); font-weight:600; font-size:12.5px; }}
   {swatches_style}
 </style></head>
 <body>
@@ -1656,13 +2114,20 @@ pub fn settings_html(
   <div class="layout">
     <nav class="side" id="s-nav">
       <a class="nav-item on" href="#sec-account" data-sec="sec-account">{ico_user}<span>You &amp; Chrome</span></a>
+      <a class="nav-item" href="#sec-autofill" data-sec="sec-autofill">{SVG_KEY}<span>Autofill and passwords</span></a>
+      <a class="nav-item" href="#permissions" data-sec="permissions">{ico_shield}<span>Privacy and security</span></a>
+      <a class="nav-item" href="#sec-safety" data-sec="sec-safety">{ico_shield}<span>Safety check</span></a>
+      <a class="nav-item" href="#sec-performance" data-sec="sec-performance">{ico_gauge}<span>Performance</span></a>
       <a class="nav-item" href="#sec-appearance" data-sec="sec-appearance">{ico_pal}<span>Appearance</span></a>
       <a class="nav-item" href="#sec-search" data-sec="sec-search">{SVG_SEARCH}<span>Search engine</span></a>
       <a class="nav-item" href="#sec-startup" data-sec="sec-startup">{ico_bolt}<span>On startup</span></a>
-      <a class="nav-item" href="#permissions" data-sec="permissions">{ico_shield}<span>Privacy and security</span></a>
-      <a class="nav-item" href="#sec-performance" data-sec="sec-performance">{ico_gauge}<span>Performance</span></a>
       <a class="nav-item" href="#sec-downloads" data-sec="sec-downloads">{ico_dl}<span>Downloads</span></a>
       <a class="nav-item" href="#sec-languages" data-sec="sec-languages">{SVG_GLOBE}<span>Languages</span></a>
+      <a class="nav-item" href="#sec-default" data-sec="sec-default">{SVG_STAR}<span>Default browser</span></a>
+      <a class="nav-item" href="#sec-a11y" data-sec="sec-a11y">{ico_user}<span>Accessibility</span></a>
+      <a class="nav-item" href="#sec-system" data-sec="sec-system">{ico_gauge}<span>System</span></a>
+      <a class="nav-item" href="#sec-reset" data-sec="sec-reset">{ico_bolt}<span>Reset settings</span></a>
+      <a class="nav-item" href="#sec-about" data-sec="sec-about">{ico_shield}<span>About rust-chrome</span></a>
     </nav>
     <div class="wrap">
       {inco_note}
@@ -1673,7 +2138,16 @@ pub fn settings_html(
           <span>Sign in with your Google Account (stays signed in across Google Search, YouTube, Gmail &amp; OAuth sites in this profile)</span>
           <button class="btn pri" id="s-google-login">{SVG_KEY}<span>Sign in to Google</span></button>
         </div>
-        <div class="row"><span>Save passwords &amp; autofill forms</span><input type="checkbox" class="rc-tog" id="s-pw" {pw_checked}></div>
+        <div class="row">
+          <div>
+            <div>Save passwords &amp; autofill forms</div>
+            <div class="muted">Manage saved logins, DPAPI encrypted vault, and import Chrome Passwords CSV</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="btn" id="s-open-pw">Password Manager</button>
+            <input type="checkbox" class="rc-tog" id="s-pw" {pw_checked}>
+          </div>
+        </div>
         <div class="row">
           <span>Desktop shortcut (pin rust-chrome icon to Windows Desktop)</span>
           <button class="btn" id="s-desktop-shortcut">Create Desktop shortcut</button>
@@ -1689,6 +2163,31 @@ pub fn settings_html(
           </div>
         </div>
         {sync_banner}
+      </div>
+      <div class="card" id="sec-autofill">
+        <h2>Autofill and passwords</h2>
+        <div class="row">
+          <div>
+            <div>Password Manager</div>
+            <div class="muted">View, edit, or import Chrome Passwords (.csv) into the DPAPI vault</div>
+          </div>
+          <button class="btn pri" id="s-open-pw-2">{SVG_KEY}<span>Open Password Manager</span></button>
+        </div>
+        <div class="row"><span>Payment methods (save and fill cards toggle)</span><input type="checkbox" class="rc-tog" id="s-pay-af" {pay_checked}></div>
+        <div class="row"><span>Addresses and more (save and fill addresses)</span><input type="checkbox" class="rc-tog" id="s-addr-af" {addr_checked}></div>
+        <div style="display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--bord);">
+          <div class="muted">Saved addresses:</div>
+          {addr_rows}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <input class="inp" style="width:150px;" id="af-name" placeholder="Full name">
+            <input class="inp" style="width:150px;" id="af-email" placeholder="Email">
+            <input class="inp" style="width:120px;" id="af-phone" placeholder="Phone">
+            <input class="inp" style="width:180px;" id="af-street" placeholder="Street address">
+            <input class="inp" style="width:120px;" id="af-city" placeholder="City">
+            <input class="inp" style="width:90px;" id="af-postal" placeholder="Postal">
+            <button class="btn pri" id="af-addr-add">Add address</button>
+          </div>
+        </div>
       </div>
       <div class="card" id="sec-appearance">
         <h2>Appearance</h2>
@@ -1711,12 +2210,34 @@ pub fn settings_html(
         <div class="row"><span>Vertical tabs (left sidebar)</span><input type="checkbox" class="rc-tog" id="s-vtabs" {vtabs_checked}></div>
         <div class="row"><span>Home page</span><div style="display:flex;gap:6px;"><input class="inp" id="s-home" value="{home}"><button class="btn pri" id="save-home">Save</button></div></div>
         <div class="row"><span>Page zoom</span><select class="inp" style="width:120px;" id="s-zoom">{zoom_opts}</select></div>
-        <div class="row"><span>Use hardware acceleration when available (requires restart)</span><input type="checkbox" class="rc-tog" id="s-hw" {hw_checked}></div>
+        {site_zoom_block}
+        <div style="padding-top:8px;border-top:1px solid var(--bord);display:flex;flex-direction:column;gap:8px;">
+          <div><strong>Customize fonts</strong> <span class="muted">(applied to web pages)</span></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <label class="muted">Font size <select class="inp" style="width:90px;" id="f-size">{f_size_opts}</select></label>
+            <label class="muted">Minimum <select class="inp" style="width:90px;" id="f-min">{f_min_opts}</select></label>
+            <label class="muted">Standard <select class="inp" style="width:140px;" id="f-std">{f_std_opts}</select></label>
+            <label class="muted">Serif <select class="inp" style="width:150px;" id="f-ser">{f_ser_opts}</select></label>
+            <label class="muted">Sans <select class="inp" style="width:130px;" id="f-san">{f_san_opts}</select></label>
+            <label class="muted">Fixed-width <select class="inp" style="width:140px;" id="f-mon">{f_mon_opts}</select></label>
+            <button class="btn pri" id="f-save">Apply fonts</button>
+          </div>
+        </div>
       </div>
       <div class="card" id="sec-search">
         <h2>Search engine</h2>
         <div class="row"><span>Search engine used in the address bar</span><select class="inp" id="s-search-preset">{search_opts}</select></div>
         <div class="row"><span>Search URL template (use &#123;&#125; or %s)</span><div style="display:flex;gap:6px;flex-direction:column;align-items:flex-end;"><div style="display:flex;gap:6px;"><input class="inp" id="s-search" value="{search_val}"><button class="btn pri" id="save-search">Save</button></div><div class="muted" id="s-search-msg" style="min-height:14px;"></div></div></div>
+        <div style="padding-top:8px;border-top:1px solid var(--bord);display:flex;flex-direction:column;gap:8px;">
+          <div><strong>Manage search engines and site search</strong> <span class="muted">(type <code>@keyword query</code> in the address bar)</span></div>
+          {site_search_rows}
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <input class="inp" style="width:100px;" id="ss-kw" placeholder="@kw">
+            <input class="inp" style="width:130px;" id="ss-name" placeholder="Name">
+            <input class="inp" style="width:240px;" id="ss-url" placeholder="https://site.com/search?q=&#123;&#125;">
+            <button class="btn pri" id="ss-add">Add shortcut</button>
+          </div>
+        </div>
       </div>
       <div class="card" id="sec-startup">
         <h2>On startup</h2>
@@ -1736,7 +2257,30 @@ pub fn settings_html(
         <div class="row"><span>Delete browsing data (cookies, cache, history, downloads)</span><button class="btn danger" id="s-clear">Delete browsing data</button></div>
         <div class="row"><span>Block ads and trackers</span><input type="checkbox" class="rc-tog" id="s-ad" {ad_checked}></div>
         <div class="row"><span>Send Global Privacy Control (Sec-GPC: 1)</span><input type="checkbox" class="rc-tog" id="s-gpc" {gpc_checked}></div>
+        <div class="row"><span>Send a &ldquo;Do Not Track&rdquo; request (DNT: 1)</span><input type="checkbox" class="rc-tog" id="s-dnt" {dnt_checked}></div>
+        <div class="row">
+          <div>
+            <div>Always use secure connections (HTTPS-First Mode)</div>
+            <div class="muted">Automatically upgrades external http:// navigations to https:// when supported</div>
+          </div>
+          <input type="checkbox" class="rc-tog" id="s-https-first" {https_first_checked}>
+        </div>
+        <div class="row"><span>Third-party cookies</span><select class="inp" id="s-cookie-mode">{cookie_opts}</select></div>
+        <div class="row">
+          <div>
+            <div>Delete cookies and site data when you close all windows</div>
+            <div class="muted">Keep OFF to stay signed in across sessions (Chrome-style)</div>
+          </div>
+          <input type="checkbox" class="rc-tog" id="s-clear-exit" {clear_exit_checked}>
+        </div>
         <div class="row"><span>Strict third-party tracker &amp; Privacy Sandbox protection</span><input type="checkbox" class="rc-tog" id="s-tp" {tp_checked}></div>
+        <div class="row">
+          <div>
+            <div>Hide cookie &amp; GDPR consent banners</div>
+            <div class="muted">Automatically hides common cookie consent overlays on websites</div>
+          </div>
+          <input type="checkbox" class="rc-tog" id="s-cookie-banners" {cookie_banner_checked}>
+        </div>
         <div class="row">
           <div>
             <div>Use secure DNS (DNS-over-HTTPS)</div>
@@ -1754,8 +2298,21 @@ pub fn settings_html(
         </div>
         <div style="display:flex;flex-direction:column;gap:6px;">{filter_rows}</div>
         <div><div class="muted" style="margin-bottom:6px;">Sites with adblock paused:</div>{ex_rows}</div>
-        <div><div class="muted" style="margin-bottom:6px;">Permissions &amp; Site Settings (Location, Camera, Microphone, Notifications, Clipboard, Motion sensors):</div><div style="display:flex;flex-direction:column;gap:8px;">{perm_rows}</div></div>
+        <div><div class="muted" style="margin-bottom:6px;">Permissions &amp; Site Settings (Location, Camera, Microphone, Notifications, Clipboard, Motion sensors, JavaScript, Pop-ups &amp; redirects, Images, Sound):</div><div style="display:flex;flex-direction:column;gap:8px;">{perm_rows}</div></div>
         <div class="row"><span>Security warning bypass list</span><button class="btn" id="s-reset">Reset allowed sites</button></div>
+      </div>
+      <div class="card" id="sec-safety">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            <h2>Safety check</h2>
+            <div class="muted">Chrome can help keep you safe from weak passwords, unprotected browsing, and broad extensions</div>
+          </div>
+          <button class="btn pri" id="s-safety-run">Check now</button>
+        </div>
+        <div class="row"><div><div>Browser engine updates</div><div>{safety_eng_badge}</div></div><button class="btn" id="s-safety-help">About engine</button></div>
+        <div class="row"><div><div>Passwords (local DPAPI vault)</div><div>{safety_pw_badge}</div></div><button class="btn" id="s-safety-pw">Review passwords</button></div>
+        <div class="row"><div><div>Safe Browsing &amp; Privacy Shield</div><div>{safety_prot_badge}</div></div>{safety_prot_btn}</div>
+        <div class="row"><div><div>Extensions review</div><div>{safety_ext_badge}</div></div><button class="btn" id="s-safety-ext">Review extensions</button></div>
       </div>
       <div class="card" id="sec-performance">
         <h2>Performance &amp; Memory Saver</h2>
@@ -1803,6 +2360,44 @@ pub fn settings_html(
         </div>
         <div class="muted">Changing the display language takes effect after restarting rust-chrome.</div>
       </div>
+      <div class="card" id="sec-default">
+        <h2>Default browser</h2>
+        {default_browser_row}
+      </div>
+      <div class="card" id="sec-a11y">
+        <h2>Accessibility</h2>
+        <div class="row"><span>Navigate pages with a text cursor (Caret browsing)</span><input type="checkbox" class="rc-tog" id="s-caret" {caret_checked}></div>
+        <div class="row"><span>Show a quick highlight on the focused object</span><input type="checkbox" class="rc-tog" id="s-focus-ring" {focus_checked}></div>
+      </div>
+      <div class="card" id="sec-system">
+        <h2>System</h2>
+        <div class="row"><span>Use graphics acceleration when available (requires restart)</span><input type="checkbox" class="rc-tog" id="s-hw" {hw_checked}></div>
+        <div class="row"><span>Warn before closing a window with multiple tabs</span><input type="checkbox" class="rc-tog" id="s-confirm-close" {confirm_close_checked}></div>
+        <div class="row">
+          <span>Open your computer&rsquo;s proxy settings</span>
+          <button class="btn" id="s-proxy-btn">Open proxy settings</button>
+        </div>
+      </div>
+      <div class="card" id="sec-reset">
+        <h2>Reset settings</h2>
+        <div class="row">
+          <div>
+            <div>Restore settings to their original defaults</div>
+            <div class="muted">Resets appearance, startup, search engine, fonts, and privacy toggles while keeping your bookmarks, history, extensions, and saved passwords</div>
+          </div>
+          <button class="btn danger" id="s-reset-all">Reset settings</button>
+        </div>
+      </div>
+      <div class="card" id="sec-about">
+        <h2>About rust-chrome</h2>
+        <div class="row">
+          <div>
+            <div><strong>rust-chrome v0.1.0</strong> (Windows x64 Desktop Browser)</div>
+            <div class="muted">Engine: {eng_ver_esc}</div>
+          </div>
+          <button class="btn" id="s-about-rel">View Releases</button>
+        </div>
+      </div>
     </div>
   </div>
 <script>
@@ -1836,6 +2431,50 @@ pub fn settings_html(
   const dskBtn = document.getElementById('s-desktop-shortcut');
   if (dskBtn) dskBtn.onclick = () => post({{ c: 'create_desktop_shortcut' }});
   document.getElementById('s-pw').onchange = () => post({{ c: 'pw_autosave' }});
+  const sOpenPw = document.getElementById('s-open-pw');
+  if (sOpenPw) sOpenPw.onclick = () => post({{ c: 'passwords' }});
+  const sOpenPw2 = document.getElementById('s-open-pw-2');
+  if (sOpenPw2) sOpenPw2.onclick = () => post({{ c: 'passwords' }});
+  document.getElementById('s-pay-af').onchange = () => post({{ c: 'toggle_autofill_pay' }});
+  document.getElementById('s-addr-af').onchange = () => post({{ c: 'toggle_autofill_addr' }});
+  document.getElementById('af-addr-add').onclick = () => {{
+    const name = (document.getElementById('af-name').value || '').trim();
+    if (!name) return;
+    post({{
+      c: 'add_saved_address',
+      name,
+      email: (document.getElementById('af-email').value || '').trim(),
+      phone: (document.getElementById('af-phone').value || '').trim(),
+      s: (document.getElementById('af-street').value || '').trim(),
+      city: (document.getElementById('af-city').value || '').trim(),
+      postal: (document.getElementById('af-postal').value || '').trim()
+    }});
+  }};
+  document.querySelectorAll('[data-rm-addr]').forEach(b => {{
+    b.onclick = () => post({{ c: 'del_saved_address', i: +b.getAttribute('data-rm-addr') }});
+  }});
+  document.getElementById('f-save').onclick = () => post({{
+    c: 'set_fonts',
+    i: +document.getElementById('f-size').value,
+    min: +document.getElementById('f-min').value,
+    s: document.getElementById('f-std').value,
+    serif: document.getElementById('f-ser').value,
+    sans: document.getElementById('f-san').value,
+    mono: document.getElementById('f-mon').value
+  }});
+  document.getElementById('ss-add').onclick = () => {{
+    const g_name = (document.getElementById('ss-kw').value || '').trim();
+    const name = (document.getElementById('ss-name').value || '').trim();
+    const u = (document.getElementById('ss-url').value || '').trim();
+    if (g_name && u) post({{ c: 'add_site_search', g_name, name, u }});
+  }};
+  document.querySelectorAll('[data-rm-ss]').forEach(b => {{
+    b.onclick = () => post({{ c: 'del_site_search', s: b.getAttribute('data-rm-ss') }});
+  }});
+  document.getElementById('s-dnt').onchange = () => post({{ c: 'toggle_dnt' }});
+  document.getElementById('s-https-first').onchange = () => post({{ c: 'toggle_https_first' }});
+  document.getElementById('s-cookie-mode').onchange = (e) => post({{ c: 'set_cookie_mode', s: e.target.value }});
+  document.getElementById('s-clear-exit').onchange = () => post({{ c: 'toggle_clear_on_exit' }});
   document.getElementById('s-auto-sync').onchange = () => post({{ c: 'auto_sync_chrome' }});
   const sNow = document.getElementById('s-sync-now');
   if (sNow) sNow.onclick = () => post({{ c: 'sync_linked_chrome' }});
@@ -1848,10 +2487,15 @@ pub fn settings_html(
   document.getElementById('s-bmbar').onchange = () => post({{ c: 'bookmarks_bar' }});
   document.getElementById('s-vtabs').onchange = () => post({{ c: 'vertical_tabs' }});
   document.getElementById('s-zoom').onchange = (e) => post({{ c: 'set_zoom', s: e.target.value }});
+  document.querySelectorAll('[data-rm-zoom]').forEach(b => {{
+    b.onclick = () => post({{ c: 'clear_site_zoom', s: b.getAttribute('data-rm-zoom') }});
+  }});
   document.getElementById('s-hw').onchange = () => post({{ c: 'hw_accel' }});
   document.getElementById('s-ad').onchange = () => post({{ c: 'adblock' }});
   document.getElementById('s-gpc').onchange = () => post({{ c: 'toggle_gpc' }});
   document.getElementById('s-tp').onchange = () => post({{ c: 'toggle_tp_block' }});
+  const sCb = document.getElementById('s-cookie-banners');
+  if (sCb) sCb.onchange = () => post({{ c: 'toggle_cookie_banners' }});
   const sDoh = document.getElementById('s-doh');
   if (sDoh) sDoh.onchange = () => post({{ c: 'toggle_doh' }});
   const sDohProv = document.getElementById('s-doh-provider');
@@ -1915,7 +2559,38 @@ pub fn settings_html(
   document.getElementById('s-dl-done').onchange = () => post({{ c: 'show_dl_done' }});
   document.getElementById('s-lang').onchange = (e) => post({{ c: 'set_lang', s: e.target.value }});
   document.getElementById('s-reset').onclick = () => post({{ c: 'reset_warnings' }});
+  const sSafetyRun = document.getElementById('s-safety-run');
+  if (sSafetyRun) sSafetyRun.onclick = () => {{
+    sSafetyRun.disabled = true;
+    sSafetyRun.textContent = 'Checking\u2026';
+    setTimeout(() => post({{ c: 'safety_check_run' }}), 180);
+  }};
+  const sSafetyFix = document.getElementById('s-safety-fix');
+  if (sSafetyFix) sSafetyFix.onclick = () => post({{ c: 'safety_fix_protections' }});
+  const sSafetyPw = document.getElementById('s-safety-pw');
+  if (sSafetyPw) sSafetyPw.onclick = () => post({{ c: 'passwords' }});
+  const sSafetyExt = document.getElementById('s-safety-ext');
+  if (sSafetyExt) sSafetyExt.onclick = () => post({{ c: 'extensions' }});
+  const sSafetyHelp = document.getElementById('s-safety-help');
+  if (sSafetyHelp) sSafetyHelp.onclick = () => {{ location.hash = '#sec-about'; }};
   document.getElementById('s-clear').onclick = () => post({{ c: 'cleardata' }});
+  document.getElementById('s-default-apps').onclick = () => post({{ c: 'open_default_apps' }});
+  const sRegDefault = document.getElementById('s-register-default');
+  if (sRegDefault) sRegDefault.onclick = () => post({{ c: 'register_default_browser' }});
+  document.getElementById('s-caret').onchange = () => post({{ c: 'toggle_caret' }});
+  document.getElementById('s-focus-ring').onchange = () => post({{ c: 'toggle_focus_outline' }});
+  document.getElementById('s-confirm-close').onchange = () => post({{ c: 'toggle_confirm_close' }});
+  document.getElementById('s-proxy-btn').onclick = () => post({{ c: 'open_proxy_settings' }});
+  const resetAllBtn = document.getElementById('s-reset-all');
+  if (resetAllBtn) resetAllBtn.onclick = () => {{
+    if (!resetAllBtn.dataset.armed) {{
+      resetAllBtn.dataset.armed = '1';
+      resetAllBtn.textContent = 'Confirm reset settings?';
+      return;
+    }}
+    post({{ c: 'reset_all_settings' }});
+  }};
+  document.getElementById('s-about-rel').onclick = () => post({{ c: 'nav', u: 'https://github.com/jearemy1/rust-chrome/releases' }});
   document.querySelectorAll('[data-unpause]').forEach(b => {{
     b.onclick = () => post({{ c: 'adblock_unpause', s: b.getAttribute('data-unpause') }});
   }});
@@ -1932,6 +2607,247 @@ pub fn settings_html(
   }});
 </script>
 </body></html>"##
+    )
+}
+
+pub fn passwords_html(
+    creds: &[SavedCredential],
+    incognito: bool,
+    scan: Option<&ScannedCsvInfo>,
+    status: &str,
+    pal: &ThemePalette,
+) -> String {
+    let vars = pal.css_vars();
+    let inco_note = if incognito {
+        "<div class=\"note\">Incognito mode: saving and auto-filling passwords is paused, and existing vault items cannot be edited in this window.</div>"
+    } else {
+        ""
+    };
+    let status_banner = if status.trim().is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"status\">{}</div>", html_escape(status))
+    };
+    let import_body = if let Some(sc) = scan {
+        let fname = html_escape(&sc.filename);
+        let p_esc = html_escape(&sc.path);
+        format!(
+            "<div class=\"scan-hit\">\
+               <div><strong>Detected Chrome export: {fname}</strong><div class=\"muted\">{} total accounts ({} new) &middot; {p_esc}</div></div>\
+               <div style=\"display:flex;gap:8px;align-items:center;flex-wrap:wrap;\">\
+                 <label style=\"display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--fg2);cursor:pointer;\"><input type=\"checkbox\" id=\"pw-clean-csv\" checked> Delete .csv after import</label>\
+                 <button class=\"btn pri\" id=\"pw-import-scanned\">Import {} accounts</button>\
+                 <button class=\"btn\" id=\"pw-rescan\">Rescan</button>\
+                 <button class=\"btn\" id=\"pw-browse-csv\">Choose file&hellip;</button>\
+               </div>\
+             </div>",
+            sc.total_rows, sc.new_rows, sc.total_rows
+        )
+    } else {
+        "<div class=\"row\">\
+           <div>\
+             <div><strong>2-Step Chrome Import</strong></div>\
+             <div class=\"muted\">1. Click <em>Open Chrome Passwords</em> &rarr; <strong>Export passwords</strong> (saves to Downloads). &nbsp;2. Click <strong>Scan Downloads</strong> to import automatically.</div>\
+           </div>\
+           <div style=\"display:flex;gap:8px;flex-wrap:wrap;\">\
+             <button class=\"btn\" id=\"pw-open-chrome\">Open Chrome Passwords</button>\
+             <button class=\"btn pri\" id=\"pw-rescan\">Scan Downloads</button>\
+             <button class=\"btn\" id=\"pw-browse-csv\">Choose .csv&hellip;</button>\
+           </div>\
+         </div>".to_string()
+    };
+
+    let mut rows_html = String::new();
+    for c in creds.iter().rev() {
+        let origin_esc = html_escape(&c.origin);
+        let name_esc = html_escape(&c.name);
+        let user_esc = html_escape(&c.username);
+        let pass_esc = html_escape(&c.password);
+        let note_esc = html_escape(&c.note);
+        let q_esc = html_escape(&format!("{} {} {} {}", c.name, c.origin, c.username, c.note));
+        rows_html.push_str(&format!(
+            "<div class=\"pw-row\" data-id=\"{}\" data-q=\"{q_esc}\" data-origin=\"{origin_esc}\" data-name=\"{name_esc}\" data-user=\"{user_esc}\" data-note=\"{note_esc}\">\
+               <div class=\"pw-ic\">{SVG_KEY}</div>\
+               <div class=\"grow\">\
+                 <div class=\"t\">{name_esc} <span class=\"muted\">{origin_esc}</span></div>\
+                 <div class=\"u\">{user_esc}</div>\
+               </div>\
+               <input class=\"pw-mask\" type=\"password\" readonly value=\"{pass_esc}\" aria-label=\"Saved password\">\
+               <div class=\"acts\">\
+                 <button class=\"btn\" data-pw-toggle>Show</button>\
+                 <button class=\"btn\" data-pw-copy=\"user\">Copy user</button>\
+                 <button class=\"btn\" data-pw-copy=\"pass\">Copy pass</button>\
+                 <button class=\"btn\" data-pw-edit=\"{}\">Edit</button>\
+                 <button class=\"btn danger\" data-pw-del=\"{}\">Delete</button>\
+               </div>\
+             </div>",
+            c.id, c.id, c.id
+        ));
+    }
+    let empty_cls = if creds.is_empty() { "" } else { " hidden" };
+    format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Password Manager</title><style>
+  {vars}
+  html,body {{ margin:0; min-height:100%; }}
+  body {{ background:var(--bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif; }}
+  header {{ background:var(--tb); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; padding:16px 28px; border-bottom:1px solid var(--bord); position:sticky; top:0; z-index:4; }}
+  h1 {{ margin:0 0 2px; font-size:20px; font-weight:500; }}
+  .sub {{ color:var(--fg2); font-size:12px; }}
+  .tools {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
+  .search-box {{ position:relative; display:inline-flex; align-items:center; }}
+  .search-box svg {{ position:absolute; left:12px; color:var(--fg2); pointer-events:none; }}
+  .search {{ height:34px; width:240px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:17px; padding:0 14px 0 34px; font:13px system-ui,sans-serif; outline:none; }}
+  .search:focus {{ border-color:var(--accent); background:var(--card); }}
+  .wrap {{ max-width:920px; margin:0 auto; padding:20px 24px 48px; display:flex; flex-direction:column; gap:14px; }}
+  .card {{ background:var(--card); border:1px solid var(--bord); border-radius:14px; padding:16px 18px; display:flex; flex-direction:column; gap:12px; }}
+  .row {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }}
+  .scan-hit {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; background:var(--accent-soft); padding:12px 14px; border-radius:12px; }}
+  .btn {{ border:1px solid var(--bord); background:var(--card); color:var(--fg); border-radius:18px; padding:6px 14px; font:500 12px system-ui,sans-serif; cursor:pointer; }}
+  .btn:hover {{ background:var(--hover); }}
+  .btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
+  .btn.danger {{ color:var(--danger); border-color:var(--bord); }}
+  .btn.danger:hover {{ background:var(--danger-soft); border-color:var(--danger); }}
+  .inp {{ height:34px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:0 10px; font:13px system-ui,sans-serif; width:100%; box-sizing:border-box; }}
+  .grid {{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }}
+  .pw-row {{ display:flex; align-items:center; gap:12px; padding:10px 4px; border-bottom:1px solid var(--bord); flex-wrap:wrap; }}
+  .pw-row:last-child {{ border-bottom:0; }}
+  .pw-ic {{ width:30px; height:30px; border-radius:8px; background:var(--omni); color:var(--accent); display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; }}
+  .grow {{ flex:1 1 220px; overflow:hidden; }}
+  .t {{ font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .u {{ color:var(--fg2); font-size:12.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .muted {{ color:var(--fg2); font-size:12px; }}
+  .pw-mask {{ width:150px; border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:8px; padding:5px 8px; font:12.5px monospace; }}
+  .acts {{ display:flex; gap:6px; flex-wrap:wrap; }}
+  .status {{ background:var(--accent-soft); color:var(--accent); padding:10px 14px; border-radius:10px; font-size:12.5px; }}
+  .note {{ background:var(--warn-bg); color:var(--warn-fg); padding:10px 14px; border-radius:10px; font-size:12.5px; }}
+  .empty {{ padding:32px 18px; color:var(--fg2); text-align:center; }}
+  .hidden {{ display:none !important; }}
+</style></head>
+<body>
+  <header>
+    <div><h1>Password Manager</h1><div class="sub">{} saved passwords &middot; Encrypted with Windows DPAPI</div></div>
+    <div class="tools">
+      <div class="search-box">{SVG_SEARCH}<input class="search" id="pw-search" placeholder="Search passwords"></div>
+      <button class="btn pri" id="pw-add-btn">Add password</button>
+      <button class="btn" id="pw-export-csv">Export CSV</button>
+    </div>
+  </header>
+  <div class="wrap">
+    {inco_note}
+    {status_banner}
+    <div class="card">
+      {import_body}
+    </div>
+    <div class="card hidden" id="pw-form-card">
+      <div class="row"><strong id="pw-form-title">Add password</strong><button class="btn" id="pw-form-cancel">Cancel</button></div>
+      <div class="grid">
+        <div><div class="muted">Site origin (https://...)</div><input class="inp" id="pw-f-origin" placeholder="https://example.com"></div>
+        <div><div class="muted">Site name</div><input class="inp" id="pw-f-name" placeholder="Example"></div>
+        <div><div class="muted">Username or email</div><input class="inp" id="pw-f-user" placeholder="you@example.com"></div>
+        <div><div class="muted">Password</div><input class="inp" id="pw-f-pass" type="password" placeholder="Password"></div>
+      </div>
+      <div><div class="muted">Note (optional)</div><input class="inp" id="pw-f-note" placeholder="Optional note"></div>
+      <div class="row"><span class="muted" id="pw-f-err"></span><button class="btn pri" id="pw-form-save">Save</button></div>
+    </div>
+    <div class="card">
+      <div class="empty{empty_cls}" id="pw-empty">No saved passwords yet. Import Chrome Passwords (.csv) above or log in to any HTTPS site to save credentials.</div>
+      <div id="pw-list">{rows_html}</div>
+    </div>
+  </div>
+<script>
+  const post = (o) => window.ipc.postMessage(JSON.stringify(o));
+  let editingId = 0;
+  const formCard = document.getElementById('pw-form-card');
+  const fOrigin = document.getElementById('pw-f-origin');
+  const fName = document.getElementById('pw-f-name');
+  const fUser = document.getElementById('pw-f-user');
+  const fPass = document.getElementById('pw-f-pass');
+  const fNote = document.getElementById('pw-f-note');
+  const fErr = document.getElementById('pw-f-err');
+  document.getElementById('pw-add-btn').onclick = () => {{
+    editingId = 0;
+    document.getElementById('pw-form-title').textContent = 'Add password';
+    fOrigin.value = ''; fName.value = ''; fUser.value = ''; fPass.value = ''; fNote.value = ''; fErr.textContent = '';
+    formCard.classList.remove('hidden');
+    fOrigin.focus();
+  }};
+  document.getElementById('pw-form-cancel').onclick = () => formCard.classList.add('hidden');
+  document.getElementById('pw-form-save').onclick = () => {{
+    if (!fOrigin.value.trim() || !fUser.value.trim() || !fPass.value) {{
+      fErr.textContent = 'Origin, username, and password are required.';
+      return;
+    }}
+    post({{ c: 'pw_upsert', i: editingId, u: fOrigin.value.trim(), g_name: fName.value.trim(), name: fUser.value.trim(), s: fPass.value, note: fNote.value.trim() }});
+  }};
+  const exBtn = document.getElementById('pw-export-csv');
+  if (exBtn) exBtn.onclick = () => post({{ c: 'pw_export_csv' }});
+  const openChrome = document.getElementById('pw-open-chrome');
+  if (openChrome) openChrome.onclick = () => post({{ c: 'pw_open_chrome_export' }});
+  const rescanBtn = document.getElementById('pw-rescan');
+  if (rescanBtn) rescanBtn.onclick = () => post({{ c: 'pw_scan_dl' }});
+  const browseBtn = document.getElementById('pw-browse-csv');
+  if (browseBtn) browseBtn.onclick = () => post({{ c: 'pw_import_csv' }});
+  const impScanBtn = document.getElementById('pw-import-scanned');
+  if (impScanBtn) impScanBtn.onclick = () => {{
+    const clean = !!document.getElementById('pw-clean-csv')?.checked;
+    post({{ c: 'pw_import_scanned', b: clean }});
+  }};
+  const searchEl = document.getElementById('pw-search');
+  if (searchEl) searchEl.oninput = () => {{
+    const q = (searchEl.value || '').trim().toLowerCase();
+    let any = false;
+    document.querySelectorAll('.pw-row').forEach(r => {{
+      const show = !q || (r.getAttribute('data-q') || '').toLowerCase().includes(q);
+      r.classList.toggle('hidden', !show);
+      if (show) any = true;
+    }});
+    document.getElementById('pw-empty').classList.toggle('hidden', any);
+  }};
+  document.querySelectorAll('[data-pw-toggle]').forEach(b => {{
+    b.onclick = () => {{
+      const inp = b.closest('.pw-row')?.querySelector('.pw-mask');
+      if (!inp) return;
+      const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password';
+      b.textContent = show ? 'Hide' : 'Show';
+    }};
+  }});
+  document.querySelectorAll('[data-pw-copy]').forEach(b => {{
+    b.onclick = () => {{
+      const row = b.closest('.pw-row');
+      if (!row || !navigator.clipboard) return;
+      const what = b.getAttribute('data-pw-copy');
+      const val = what === 'user' ? (row.getAttribute('data-user') || '') : (row.querySelector('.pw-mask')?.value || '');
+      navigator.clipboard.writeText(val).then(() => {{
+        const orig = b.textContent;
+        b.textContent = 'Copied';
+        setTimeout(() => {{ b.textContent = orig; }}, 1200);
+      }}).catch(() => {{}});
+    }};
+  }});
+  document.querySelectorAll('[data-pw-edit]').forEach(b => {{
+    b.onclick = () => {{
+      const row = b.closest('.pw-row');
+      if (!row) return;
+      editingId = +b.getAttribute('data-pw-edit');
+      document.getElementById('pw-form-title').textContent = 'Edit password';
+      fOrigin.value = row.getAttribute('data-origin') || '';
+      fName.value = row.getAttribute('data-name') || '';
+      fUser.value = row.getAttribute('data-user') || '';
+      fPass.value = row.querySelector('.pw-mask')?.value || '';
+      fNote.value = row.getAttribute('data-note') || '';
+      fErr.textContent = '';
+      formCard.classList.remove('hidden');
+      fPass.focus();
+    }};
+  }});
+  document.querySelectorAll('[data-pw-del]').forEach(b => {{
+    b.onclick = () => post({{ c: 'pw_delete', i: +b.getAttribute('data-pw-del') }});
+  }});
+</script>
+</body></html>"#,
+        creds.len()
     )
 }
 
@@ -1991,6 +2907,13 @@ pub fn extensions_html(
             "light" => "<span class=\"badge ram-light\" title=\"Popup/options only — minimal RAM overhead\">Light</span>",
             _ => "<span class=\"badge\" title=\"Background service worker or site-scoped script\">Background</span>",
         };
+        let pin_btn = if !incognito && ext.enabled {
+            let lbl = if ext.pinned { "Unpin from toolbar" } else { "Pin to toolbar" };
+            let cls = if ext.pinned { "btn pri" } else { "btn" };
+            format!("<button class=\"{cls}\" data-pin-ext=\"{id}\">{lbl}</button>")
+        } else {
+            String::new()
+        };
         let switches_css = switch_css();
         let initial_ch: String = ext
             .name
@@ -2000,7 +2923,7 @@ pub fn extensions_html(
             .unwrap_or_else(|| "E".into());
         let _ = switches_css;
         cards.push_str(&format!(
-            "<div class=\"card\"><div class=\"ext-top\"><div class=\"ext-badge\">{initial_ch}</div><div class=\"ext-head\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span>{source_badge}{ram_badge}{mode_badge}</div><div class=\"desc\">{desc}</div></div><label class=\"tog\"><input type=\"checkbox\" class=\"rc-tog\" data-toggle=\"{id}\" {checked}></label></div><div class=\"meta\">ID: {id} &middot; {path}</div><div class=\"acts\">{popup_btn}{action_btn}{opt_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
+            "<div class=\"card\"><div class=\"ext-top\"><div class=\"ext-badge\">{initial_ch}</div><div class=\"ext-head\"><div class=\"top\"><span class=\"name\">{name}</span><span class=\"badge\">v{ver}</span><span class=\"badge\">MV{mv}</span>{source_badge}{ram_badge}{mode_badge}</div><div class=\"desc\">{desc}</div></div><label class=\"tog\"><input type=\"checkbox\" class=\"rc-tog\" data-toggle=\"{id}\" {checked}></label></div><div class=\"meta\">ID: {id} &middot; {path}</div><div class=\"acts\">{popup_btn}{action_btn}{opt_btn}{pin_btn}<button class=\"btn danger\" data-rem=\"{id}\">Remove</button></div></div>"
         ));
     }
     let heavy_active = entries
@@ -2138,6 +3061,9 @@ pub fn extensions_html(
   document.querySelectorAll('[data-run-action]').forEach(el => {{
     el.onclick = () => post({{ c: 'ext_action', s: el.getAttribute('data-run-action') }});
   }});
+  document.querySelectorAll('[data-pin-ext]').forEach(el => {{
+    el.onclick = () => post({{ c: 'ext_pin', s: el.getAttribute('data-pin-ext') }});
+  }});
 </script>
 </body></html>"#,
         n = entries.len(),
@@ -2159,18 +3085,34 @@ pub fn tasks_html(
     for t in tabs {
         let title = html_escape(if t.title.is_empty() { "New Tab" } else { &t.title });
         let url = html_escape(&t.url);
-        let status = if t.active {
-            "<span class=\"badge ok\">Active</span>"
+        let mut status = if t.active {
+            "<span class=\"badge ok\">Active</span>".to_string()
         } else if t.sleeping {
-            "<span class=\"badge sleep\">Sleeping (~0 MB WebView)</span>"
+            "<span class=\"badge sleep\">Sleeping (~0 MB WebView)</span>".to_string()
         } else if t.audible {
-            "<span class=\"badge warn\">Playing audio</span>"
+            "<span class=\"badge warn\">Playing audio</span>".to_string()
         } else if t.pinned {
-            "<span class=\"badge\">Pinned</span>"
+            "<span class=\"badge\">Pinned</span>".to_string()
         } else if t.loading {
-            "<span class=\"badge\">Loading&#8230;</span>"
+            "<span class=\"badge\">Loading&#8230;</span>".to_string()
         } else {
-            "<span class=\"badge\">Loaded</span>"
+            "<span class=\"badge\">Loaded</span>".to_string()
+        };
+        if t.is_split {
+            status.push_str(" <span class=\"badge\">Split</span>");
+        }
+        if !t.group_name.is_empty() {
+            status.push_str(&format!(
+                " <span class=\"badge\">{}</span>",
+                html_escape(&t.group_name)
+            ));
+        }
+        let mem_cell = if t.sleeping {
+            "~0.0 MB".to_string()
+        } else if let Some(kb) = t.mem_kb {
+            format!("{:.1} MB", kb as f64 / 1024.0)
+        } else {
+            "—".to_string()
         };
         let sleep_btn = if t.sleeping {
             format!("<button class=\"btn\" data-wake=\"{}\">Wake</button>", t.id)
@@ -2189,7 +3131,7 @@ pub fn tasks_html(
             String::new()
         };
         tab_rows.push_str(&format!(
-            "<tr><td><div class=\"t\">{title}</div><div class=\"u\">{url}</div></td><td>{status}</td><td class=\"acts\"><button class=\"btn\" data-go=\"{}\">Focus</button>{sleep_btn}{close_btn}</td></tr>",
+            "<tr><td><div class=\"t\">{title}</div><div class=\"u\">{url}</div></td><td>{status}</td><td>{mem_cell}</td><td class=\"acts\"><button class=\"btn\" data-go=\"{}\">Focus</button>{sleep_btn}{close_btn}</td></tr>",
             t.id
         ));
     }
@@ -2244,15 +3186,16 @@ pub fn tasks_html(
 <body>
   <header>
     <div><h1>Task Manager</h1><div class="sub">rustchrome://tasks &middot; {live_cnt} live WebView(s) &middot; {sleeping_cnt} sleeping &middot; Total RSS ~{total_mb} MB &middot; Shift+Esc</div></div>
-    <button class="btn" id="tm-ref">Refresh</button>
+    <div class="acts"><button class="btn" id="tm-sc">Shortcut Desktop &amp; Start Menu</button><button class="btn" id="tm-ref">Refresh</button></div>
   </header>
   <div class="wrap">
     <div class="card">
       <h2>Tabs &amp; WebViews</h2>
-      <table><thead><tr><th>Task</th><th>Status</th><th>Action</th></tr></thead><tbody>{tab_rows}</tbody></table>
+      <table><thead><tr><th>Task</th><th>Status</th><th>Memory</th><th>Action</th></tr></thead><tbody>{tab_rows}</tbody></table>
     </div>
     <div class="card">
-      <h2>Processes (Rust shell + Chromium WebView2)</h2>
+      <h2>Processes (rust-chrome.exe + WebView2 Subprocesses)</h2>
+      <div class="u" style="margin-bottom:8px;">In Windows Task Manager, <strong>rust-chrome.exe</strong> is the browser shell and its Chromium GPU/Network/Renderer engines appear as child <strong>msedgewebview2.exe</strong> processes.</div>
       <table><thead><tr><th>Process</th><th>PID</th><th>Memory</th></tr></thead><tbody>{proc_rows}</tbody></table>
     </div>
     <div class="card">
@@ -2263,6 +3206,7 @@ pub fn tasks_html(
 <script>
   const post = (o) => window.ipc.postMessage(JSON.stringify(o));
   document.getElementById('tm-ref').onclick = () => post({{ c: 'tasks' }});
+  document.getElementById('tm-sc').onclick = () => post({{ c: 'create_desktop_shortcut' }});
   document.querySelectorAll('[data-go]').forEach(b => {{ b.onclick = () => post({{ c: 'activate', i: +b.getAttribute('data-go') }}); }});
   document.querySelectorAll('[data-sleep]').forEach(b => {{ b.onclick = () => post({{ c: 'sleep_tab', i: +b.getAttribute('data-sleep') }}); }});
   document.querySelectorAll('[data-wake]').forEach(b => {{ b.onclick = () => post({{ c: 'wake_tab', i: +b.getAttribute('data-wake') }}); }});
@@ -2375,6 +3319,85 @@ pub fn reader_html(article: Option<&ReaderArticle>, pal: &ThemePalette) -> Strin
     )
 }
 
+pub fn profile_picker_html(
+    profiles: &[Profile],
+    active_profile: &str,
+    show_on_startup: bool,
+    pal: &ThemePalette,
+) -> String {
+    let vars = pal.css_vars();
+    let mut cards = String::new();
+    let palette_colors = ["#1a73e8", "#1e8e3e", "#a142f4", "#d93025", "#f9ab00", "#00acc1"];
+    for (idx, p) in profiles.iter().filter(|p| !p.incognito).enumerate() {
+        let name_esc = html_escape(&p.name);
+        let initial = p
+            .name
+            .chars()
+            .next()
+            .unwrap_or('P')
+            .to_uppercase()
+            .to_string();
+        let initial_esc = html_escape(&initial);
+        let bg = palette_colors[idx % palette_colors.len()];
+        let active_badge = if p.name == active_profile {
+            r#"<span class="badge">Last used</span>"#
+        } else {
+            ""
+        };
+        cards.push_str(&format!(
+            r#"<button class="p-card" type="button" data-prof="{name_esc}"><div class="av" style="background:{bg}">{initial_esc}</div><div class="p-name">{name_esc}</div>{active_badge}</button>"#
+        ));
+    }
+    let show_checked = if show_on_startup { "checked" } else { "" };
+    format!(
+        r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Choose a profile — rust-chrome</title><style>
+  {vars}
+  html,body{{margin:0;height:100%;}}
+  body{{background:var(--bg);color:var(--fg);font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;display:flex;flex-direction:column;justify-content:space-between;-webkit-font-smoothing:antialiased;user-select:none;}}
+  .top-bar{{height:34px;display:flex;align-items:center;justify-content:space-between;padding:0 10px 0 16px;-webkit-app-region:drag;}}
+  .brand{{font-size:12px;color:var(--fg2);font-weight:500;}}
+  .win-btn{{width:34px;height:28px;border:0;background:transparent;color:var(--fg2);border-radius:6px;cursor:pointer;font-size:14px;-webkit-app-region:no-drag;}}
+  .win-btn:hover{{background:var(--hov);color:var(--fg);}}
+  .main{{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:12px 28px;gap:10px;}}
+  h1{{margin:0;font-size:24px;font-weight:500;letter-spacing:-.2px;}}
+  .sub{{color:var(--fg2);font-size:13px;margin-bottom:14px;text-align:center;}}
+  .grid{{display:flex;flex-wrap:wrap;justify-content:center;gap:14px;max-width:660px;}}
+  .p-card{{width:142px;padding:18px 12px 14px;border-radius:14px;border:1px solid var(--bord);background:var(--card);color:var(--fg);display:flex;flex-direction:column;align-items:center;gap:10px;cursor:pointer;transition:transform .12s,border-color .12s,box-shadow .12s;font:inherit;}}
+  .p-card:hover{{transform:translateY(-2px);border-color:var(--accent);box-shadow:0 6px 18px rgba(0,0,0,.14);}}
+  .av{{width:56px;height:56px;border-radius:50%;color:#fff;font-size:24px;font-weight:600;display:flex;align-items:center;justify-content:center;}}
+  .p-name{{font-size:13.5px;font-weight:500;max-width:118px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}}
+  .badge{{font-size:10.5px;color:var(--accent);background:var(--accent-soft);padding:2px 8px;border-radius:99px;}}
+  .foot{{padding:14px 24px;border-top:1px solid var(--bord);display:flex;align-items:center;justify-content:space-between;gap:12px;background:var(--tb);}}
+  .btn{{padding:7px 14px;border-radius:99px;border:1px solid var(--bord);background:var(--card);color:var(--fg);cursor:pointer;font:inherit;font-size:12.5px;}}
+  .btn:hover{{background:var(--hov);}}
+  label.chk{{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--fg2);cursor:pointer;}}
+</style></head>
+<body>
+  <div class="top-bar"><span class="brand">rust-chrome</span><button class="win-btn" id="pk-close" title="Close">&#10005;</button></div>
+  <div class="main">
+    <h1>Who&#8217;s using rust-chrome?</h1>
+    <div class="sub">With rust-chrome profiles you can separate work, personal, and testing sessions.</div>
+    <div class="grid">{cards}</div>
+  </div>
+  <div class="foot">
+    <button class="btn" id="pk-guest">Browse as Guest</button>
+    <label class="chk"><input type="checkbox" id="pk-startup" {show_checked}>Show on startup</label>
+  </div>
+<script>
+(() => {{
+  const post = (o) => window.ipc && window.ipc.postMessage(JSON.stringify(o));
+  document.querySelectorAll('.p-card[data-prof]').forEach((btn) => {{
+    btn.onclick = () => post({{ c: 'pick_startup_profile', s: btn.getAttribute('data-prof') || '' }});
+  }});
+  document.getElementById('pk-guest').onclick = () => post({{ c: 'pick_startup_guest' }});
+  document.getElementById('pk-startup').onchange = (e) => post({{ c: 'set_profile_picker_on_startup', b: !!e.target.checked }});
+  document.getElementById('pk-close').onclick = () => post({{ c: 'win_close' }});
+}})();
+</script></body></html>"#
+    )
+}
+
 pub fn help_html(pal: &ThemePalette) -> String {
     let vars = pal.css_vars();
     format!(
@@ -2403,8 +3426,41 @@ pub fn help_html(pal: &ThemePalette) -> String {
     )
 }
 
-pub fn shortcuts_html(pal: &ThemePalette) -> String {
+fn render_combo_kbd(combo: &str) -> String {
+    combo
+        .split('+')
+        .map(|part| format!("<kbd>{}</kbd>", html_escape(part.trim())))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+pub fn shortcuts_html(settings: &Settings, pal: &ThemePalette) -> String {
     let vars = pal.css_vars();
+    let mut custom_rows = String::new();
+    for &(id, label, def_combo) in crate::storage::CUSTOMIZABLE_SHORTCUTS {
+        let active = settings
+            .custom_shortcuts
+            .get(id)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::as_str)
+            .unwrap_or(def_combo);
+        let is_custom = settings.custom_shortcuts.contains_key(id);
+        let kbd_html = render_combo_kbd(active);
+        let badge = if is_custom {
+            " <span class=\"pill\">Custom</span>"
+        } else {
+            ""
+        };
+        let reset_btn = if is_custom {
+            format!("<button class=\"btn\" data-sc-reset=\"{id}\">Reset</button>")
+        } else {
+            String::new()
+        };
+        custom_rows.push_str(&format!(
+            "<tr><td>{kbd_html}{badge}</td><td>{label}</td><td style=\"text-align:right;white-space:nowrap;\"><button class=\"btn\" data-sc-rebind=\"{id}\">Rebind</button> {reset_btn}</td></tr>",
+            label = html_escape(label),
+        ));
+    }
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>Keyboard shortcuts</title><style>
@@ -2416,16 +3472,25 @@ pub fn shortcuts_html(pal: &ThemePalette) -> String {
   .sub{{color:var(--fg2);font-size:12px;}}
   .wrap{{max-width:860px;margin:0 auto;padding:22px 24px 48px;display:grid;grid-template-columns:repeat(auto-fill,minmax(370px,1fr));gap:16px;align-items:start;}}
   .card{{background:var(--card);border:1px solid var(--bord);border-radius:14px;padding:16px 18px;}}
-  .card h2{{margin:0 0 10px;font-size:14px;font-weight:600;color:var(--accent);}}
+  .card.full{{grid-column:1 / -1;}}
+  .card h2{{margin:0 0 10px;font-size:14px;font-weight:600;color:var(--accent);display:flex;align-items:center;justify-content:space-between;gap:8px;}}
   table{{width:100%;border-collapse:collapse;}}
-  td{{padding:8px 0;border-bottom:1px solid var(--bord);font-size:13px;}}
+  td{{padding:8px 4px;border-bottom:1px solid var(--bord);font-size:13px;}}
   tr:last-child td{{border-bottom:0;}}
   td:first-child{{color:var(--fg2);padding-right:12px;white-space:nowrap;}}
   kbd{{background:var(--omni);color:var(--fg);border:1px solid var(--bord);border-radius:5px;padding:2px 7px;font:11.5px ui-monospace,Consolas,monospace;box-shadow:inset 0 -1px 0 var(--bord);}}
+  .btn{{border:1px solid var(--bord);background:var(--omni);color:var(--fg);border-radius:8px;padding:4px 10px;font:12px system-ui,sans-serif;cursor:pointer;}}
+  .btn:hover{{background:var(--hover);}}
+  .btn.pri{{background:var(--accent);color:var(--accent-fg);border-color:var(--accent);}}
+  .pill{{display:inline-block;margin-left:6px;padding:1px 7px;border-radius:99px;font-size:10.5px;font-weight:600;background:var(--accent-soft);color:var(--accent);}}
 </style></head>
 <body>
-  <header><h1>Keyboard &amp; Mouse Shortcuts</h1><div class="sub">rustchrome://shortcuts &middot; Quick navigation and power controls</div></header>
+  <header><h1>Keyboard &amp; Mouse Shortcuts</h1><div class="sub">rustchrome://shortcuts &middot; Quick navigation, power controls &amp; custom hotkeys</div></header>
   <div class="wrap">
+    <div class="card full"><h2><span>Customize shortcuts</span><button class="btn" id="sc-reset-all">Reset all to defaults</button></h2>
+      <div class="sub" style="margin-bottom:8px;">Click <b>Rebind</b> then press a shortcut (e.g. <code>Ctrl+Shift+M</code> or <code>Alt+V</code>). Press <code>Esc</code> alone to cancel.</div>
+      <table>{custom_rows}</table>
+    </div>
     <div class="card"><h2>Tabs &amp; Windows</h2><table>
       <tr><td><kbd>Ctrl</kbd>+<kbd>T</kbd></td><td>New tab</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>W</kbd></td><td>Close tab</td></tr>
@@ -2456,6 +3521,7 @@ pub fn shortcuts_html(pal: &ThemePalette) -> String {
       <tr><td><kbd>Ctrl</kbd>+<kbd>J</kbd></td><td>Downloads</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save page as&#8230;</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>P</kbd></td><td>Print</td></tr>
+      <tr><td><kbd>Ctrl</kbd>+<kbd>U</kbd></td><td>View page source</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>F</kbd></td><td>Find in page</td></tr>
       <tr><td><kbd>F11</kbd></td><td>Full screen</td></tr>
       <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Del</kbd></td><td>Delete browsing data</td></tr>
@@ -2463,6 +3529,73 @@ pub fn shortcuts_html(pal: &ThemePalette) -> String {
       <tr><td><kbd>Shift</kbd>+<kbd>Esc</kbd></td><td>Task manager</td></tr>
     </table></div>
   </div>
+<script>
+(() => {{
+  const post = (o) => window.ipc && window.ipc.postMessage(JSON.stringify(o));
+  let activeBtn = null;
+  let activeAction = '';
+  function cancelRebind() {{
+    if (activeBtn) {{
+      activeBtn.classList.remove('pri');
+      activeBtn.textContent = 'Rebind';
+    }}
+    activeBtn = null;
+    activeAction = '';
+  }}
+  function formatKey(e) {{
+    const k = e.key || '';
+    const low = k.toLowerCase();
+    if (['control','shift','alt','meta'].includes(low)) return '';
+    if (k === 'Escape' && !e.shiftKey && !e.ctrlKey && !e.altKey) return 'CANCEL';
+    let keyName = '';
+    if (/^f([1-9]|1[0-2])$/i.test(k)) keyName = k.toUpperCase();
+    else if (k === 'Tab') keyName = 'Tab';
+    else if (k === 'Escape') keyName = 'Esc';
+    else if (k === 'Delete') keyName = 'Del';
+    else if (k === ' ') keyName = 'Space';
+    else if (k === 'ArrowLeft') keyName = 'Left';
+    else if (k === 'ArrowRight') keyName = 'Right';
+    else if (k.length === 1 && /^[a-z0-9]$/i.test(k)) keyName = k.toUpperCase();
+    else return '';
+    const isFn = /^F([1-9]|1[0-2])$/.test(keyName);
+    const isShiftEsc = e.shiftKey && !e.ctrlKey && !e.altKey && keyName === 'Esc';
+    if (!e.ctrlKey && !e.altKey && !isFn && !isShiftEsc) return '';
+    const parts = [];
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    parts.push(keyName);
+    return parts.join('+');
+  }}
+  document.querySelectorAll('[data-sc-rebind]').forEach(btn => {{
+    btn.onclick = () => {{
+      const act = btn.getAttribute('data-sc-rebind');
+      if (activeBtn === btn) {{ cancelRebind(); return; }}
+      cancelRebind();
+      activeBtn = btn;
+      activeAction = act;
+      btn.classList.add('pri');
+      btn.textContent = 'Press keys\u2026';
+    }};
+  }});
+  document.querySelectorAll('[data-sc-reset]').forEach(btn => {{
+    btn.onclick = () => post({{ c: 'set_shortcut', k: btn.getAttribute('data-sc-reset'), s: '' }});
+  }});
+  const resetAll = document.getElementById('sc-reset-all');
+  if (resetAll) resetAll.onclick = () => post({{ c: 'reset_shortcuts' }});
+  window.addEventListener('keydown', (e) => {{
+    if (!activeAction) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const combo = formatKey(e);
+    if (combo === 'CANCEL') {{ cancelRebind(); return; }}
+    if (!combo) return;
+    const act = activeAction;
+    cancelRebind();
+    post({{ c: 'set_shortcut', k: act, s: combo }});
+  }}, true);
+}})();
+</script>
 </body></html>"#
     )
 }
@@ -2583,17 +3716,19 @@ fn ntp_tiles_html(settings: &Settings, sites: &[TopSite], incognito: bool) -> St
 
 pub fn start_html(
     incognito: bool,
+    guest: bool,
     settings: &Settings,
     chrome_profiles: &[ChromeProfileInfo],
     sites: &[TopSite],
     pal: &ThemePalette,
 ) -> String {
+    let private_mode = incognito || guest;
     let vars = pal.css_vars();
     let search_ph = html_escape(&format!(
         "Search {} or type a URL",
         crate::security::search_engine_name(&settings.search_url)
     ));
-    let tiles_html = ntp_tiles_html(settings, sites, incognito);
+    let tiles_html = ntp_tiles_html(settings, sites, private_mode);
     let swatches_style = swatch_css();
     let switches_css = switch_css();
     let swatches_html = render_color_swatches(&settings.theme_color, &pal.seed_hex);
@@ -2602,7 +3737,9 @@ pub fn start_html(
     let bmbar_on = if settings.show_bookmarks_bar { " checked" } else { "" };
     let home_on = if settings.show_home_button { " checked" } else { "" };
     let vtabs_on = if settings.vertical_tabs { " checked" } else { "" };
-    let hint = if incognito {
+    let hint = if guest {
+        "Pages you view in this window won\u{2019}t appear in browser history and won\u{2019}t leave cookies or other traces when you close all open Guest windows. Downloaded files will still be preserved.".to_string()
+    } else if incognito {
         "History, cookies, site data, and form entries are cleared when all Incognito windows close.".to_string()
     } else if let Some(dir) = settings.linked_chrome_profile.as_deref() {
         let label = chrome_profiles
@@ -2617,7 +3754,18 @@ pub fn start_html(
     } else {
         String::new()
     };
-    let inco_cards = if incognito {
+    let inco_cards = if guest {
+        r#"<div class="inco-grid">
+    <div class="inco-card">
+      <h3>What Guest mode isolates</h3>
+      <ul><li>Existing profiles, bookmarks, passwords, and extensions are hidden</li><li>Session history and site cookies wipe automatically when Guest closes</li></ul>
+    </div>
+    <div class="inco-card">
+      <h3>Still visible to external parties</h3>
+      <ul><li>Websites you visit and accounts you sign into</li><li>Downloaded files remain in your Downloads folder</li></ul>
+    </div>
+  </div>"#
+    } else if incognito {
         r#"<div class="inco-grid">
     <div class="inco-card">
       <h3>What stays private</h3>
@@ -2631,13 +3779,21 @@ pub fn start_html(
     } else {
         ""
     };
-    let logo_html = if incognito {
+    let logo_html = if guest {
+        "<div class=\"inco-hero\"><div class=\"inco-ring\"><svg width=\"36\" height=\"36\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"8.5\" r=\"4\"/><path d=\"M4.5 20a7.5 7.5 0 0 1 15 0\"/></svg></div><div class=\"wordmark\">You\u{2019}re browsing as a Guest</div></div>".to_string()
+    } else if incognito {
         "<div class=\"inco-hero\"><div class=\"inco-ring\"><svg width=\"36\" height=\"36\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"><path d=\"M3 11h18M7 11l1.5-5h7L17 11\"/><circle cx=\"8\" cy=\"16.5\" r=\"2.5\"/><circle cx=\"16\" cy=\"16.5\" r=\"2.5\"/><path d=\"M10.5 16.5h3\"/></svg></div><div class=\"wordmark\">You\u{2019}ve gone Incognito</div></div>".to_string()
     } else {
         format!("<div class=\"brand-hero\"><span class=\"brand-mark\">{BRAND_LOGO_SVG}</span><span class=\"wordmark\">rust-chrome</span></div>")
     };
-    let title = if incognito { "Incognito" } else { "New Tab" };
-    let onboarding_card = if !incognito
+    let title = if guest {
+        "Guest"
+    } else if incognito {
+        "Incognito"
+    } else {
+        "New Tab"
+    };
+    let onboarding_card = if !private_mode
         && settings.linked_chrome_profile.is_none()
         && !settings.chrome_onboarding_done
         && !chrome_profiles.is_empty()
@@ -2670,7 +3826,7 @@ pub fn start_html(
     } else {
         String::new()
     };
-    let customize_btn = if incognito {
+    let customize_btn = if private_mode {
         String::new()
     } else {
         format!(
@@ -3047,10 +4203,10 @@ pub const HTTP_WARN_JS: &str = r#"(function(){
 })();"#;
 
 pub fn find_bar_js(dark: bool, accent: &str) -> String {
-    let (bg, border, fg, fg2) = if dark {
-        ("#292a2d", "#3c4043", "#e8eaed", "#9aa0a6")
+    let (bg, border, fg, fg2, bad) = if dark {
+        ("#292a2d", "#3c4043", "#e8eaed", "#9aa0a6", "#f28b82")
     } else {
-        ("#ffffff", "#dadce0", "#202124", "#5f6368")
+        ("#ffffff", "#dadce0", "#202124", "#5f6368", "#c5221f")
     };
     let clean_accent = if accent.starts_with('#')
         && accent.len() == 7
@@ -3069,7 +4225,11 @@ pub fn find_bar_js(dark: bool, accent: &str) -> String {
     try{{ var s=window.getSelection(); if(s) s.removeAllRanges(); }}catch(e){{}}
   }}
   var ex=document.getElementById(id);
-  if(ex){{ ex.remove(); var stEl=document.getElementById(stId); if(stEl) stEl.remove(); clearHighlights(); return; }}
+  if(ex){{
+    var exq=ex.querySelector('#__rc_find_q');
+    if(exq && document.activeElement!==exq){{ exq.focus(); exq.select(); return; }}
+    ex.remove(); var stEl=document.getElementById(stId); if(stEl) stEl.remove(); clearHighlights(); return;
+  }}
   if(!document.getElementById(stId)){{
     var st=document.createElement('style');
     st.id=stId;
@@ -3078,23 +4238,31 @@ pub fn find_bar_js(dark: bool, accent: &str) -> String {
   }}
   var d=document.createElement('div');
   d.id=id;
-  d.innerHTML='<input id="__rc_find_q" placeholder="Find in page"><span id="__rc_find_cnt"></span><span id="__rc_find_prev" title="Previous">&#8593;</span><span id="__rc_find_next" title="Next">&#8595;</span><span id="__rc_find_close" title="Close">&#10005;</span>';
-  d.style.cssText='position:fixed;top:10px;right:14px;z-index:2147483647;display:flex;gap:6px;align-items:center;background:{bg};border:1px solid {border};border-top:2px solid {clean_accent};border-radius:10px;padding:6px 10px;box-shadow:0 4px 14px rgba(0,0,0,.32);';
+  d.innerHTML='<input id="__rc_find_q" placeholder="Find in page"><span id="__rc_find_cnt"></span><button type="button" id="__rc_find_case" title="Match case" aria-pressed="false">Aa</button><span id="__rc_find_sep"></span><span id="__rc_find_prev" title="Previous (Shift+Enter)">&#8593;</span><span id="__rc_find_next" title="Next (Enter)">&#8595;</span><span id="__rc_find_close" title="Close (Esc)">&#10005;</span>';
+  d.style.cssText='position:fixed;top:10px;right:14px;z-index:2147483647;display:flex;gap:5px;align-items:center;background:{bg};border:1px solid {border};border-top:2px solid {clean_accent};border-radius:10px;padding:6px 10px;box-shadow:0 4px 14px rgba(0,0,0,.32);';
   document.documentElement.appendChild(d);
   var q=d.querySelector('#__rc_find_q');
   var cnt=d.querySelector('#__rc_find_cnt');
+  var mcBtn=d.querySelector('#__rc_find_case');
+  var sep=d.querySelector('#__rc_find_sep');
   q.style.cssText='border:0;outline:none;width:165px;background:transparent;color:{fg};font:13px system-ui,sans-serif;';
-  cnt.style.cssText='color:{fg2};font:12px system-ui,sans-serif;min-width:34px;text-align:center;user-select:none;';
+  cnt.style.cssText='color:{fg2};font:12px system-ui,sans-serif;min-width:44px;text-align:right;font-variant-numeric:tabular-nums;user-select:none;';
+  sep.style.cssText='width:1px;height:16px;background:{border};margin:0 2px;';
+  mcBtn.style.cssText='border:1px solid transparent;border-radius:5px;padding:1px 6px;background:transparent;color:{fg2};font:600 12px system-ui,sans-serif;cursor:pointer;';
   var step=d.querySelectorAll('#__rc_find_prev,#__rc_find_next,#__rc_find_close');
   for(var i=0;i<step.length;i++){{ step[i].style.cssText='cursor:pointer;padding:2px 6px;border-radius:4px;color:{fg2};user-select:none;'; }}
-  var ranges=[]; var idx=-1;
+  var ranges=[]; var idx=-1; var matchCase=false;
+  function setCount(txt, isMiss){{
+    cnt.textContent=txt;
+    cnt.style.color=isMiss?'{bad}':'{fg2}';
+  }}
   function collectRanges(term){{
     ranges=[]; idx=-1;
     clearHighlights();
-    if(!term){{ cnt.textContent=''; return; }}
-    var low=term.toLowerCase();
+    if(!term){{ setCount('',false); return; }}
+    var needle=matchCase?term:term.toLowerCase();
     var root=document.body||document.documentElement;
-    if(!root){{ cnt.textContent='0/0'; return; }}
+    if(!root){{ setCount('0/0',true); return; }}
     var tw=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,{{
       acceptNode:function(n){{
         var p=n.parentElement;
@@ -3108,16 +4276,17 @@ pub fn find_bar_js(dark: bool, accent: &str) -> String {
     }});
     var node;
     while((node=tw.nextNode()) && ranges.length<2000){{
-      var text=(node.nodeValue||'').toLowerCase();
+      var raw=node.nodeValue||'';
+      var hay=matchCase?raw:raw.toLowerCase();
       var from=0;
-      while(from<=text.length-low.length){{
-        var pos=text.indexOf(low,from);
+      while(from<=hay.length-needle.length){{
+        var pos=hay.indexOf(needle,from);
         if(pos<0) break;
         var r=document.createRange();
         r.setStart(node,pos);
-        r.setEnd(node,pos+low.length);
+        r.setEnd(node,pos+needle.length);
         ranges.push(r);
-        from=pos+low.length;
+        from=pos+needle.length;
         if(ranges.length>=2000) break;
       }}
     }}
@@ -3125,12 +4294,12 @@ pub fn find_bar_js(dark: bool, accent: &str) -> String {
       idx=0;
       paintCurrent(false);
     }} else {{
-      cnt.textContent='0/0';
+      setCount('0/0',true);
     }}
   }}
   function paintCurrent(back){{
-    if(!ranges.length){{ cnt.textContent=q.value?'0/0':''; clearHighlights(); return; }}
-    cnt.textContent=(idx+1)+'/'+ranges.length;
+    if(!ranges.length){{ setCount(q.value?'0/0':'',!!q.value); clearHighlights(); return; }}
+    setCount((idx+1)+'/'+ranges.length,false);
     var r=ranges[idx];
     if(window.CSS&&CSS.highlights){{
       try{{
@@ -3138,7 +4307,7 @@ pub fn find_bar_js(dark: bool, accent: &str) -> String {
         CSS.highlights.set('rc-find-cur',new Highlight(r));
       }}catch(e){{}}
     }} else if(q.value){{
-      window.find(q.value,false,!!back,true);
+      window.find(q.value,matchCase,!!back,true);
     }}
     try{{
       var s=window.getSelection();
@@ -3148,12 +4317,20 @@ pub fn find_bar_js(dark: bool, accent: &str) -> String {
     }}catch(e){{}}
   }}
   function go(back){{
-    if(!q.value){{ cnt.textContent=''; clearHighlights(); return; }}
+    if(!q.value){{ setCount('',false); clearHighlights(); return; }}
     if(!ranges.length){{ collectRanges(q.value); return; }}
     idx=back?(idx-1+ranges.length)%ranges.length:(idx+1)%ranges.length;
     paintCurrent(back);
   }}
   function closeFind(){{ d.remove(); var stEl=document.getElementById(stId); if(stEl) stEl.remove(); clearHighlights(); }}
+  mcBtn.onclick=function(){{
+    matchCase=!matchCase;
+    mcBtn.setAttribute('aria-pressed', matchCase?'true':'false');
+    mcBtn.style.borderColor=matchCase?'{clean_accent}':'transparent';
+    mcBtn.style.color=matchCase?'{clean_accent}':'{fg2}';
+    collectRanges(q.value);
+    q.focus();
+  }};
   q.addEventListener('input',function(){{ collectRanges(q.value); }});
   d.querySelector('#__rc_find_next').onclick=function(){{go(false);}};
   d.querySelector('#__rc_find_prev').onclick=function(){{go(true);}};
@@ -3287,6 +4464,7 @@ mod tests {
             source: Some("Chrome (<Work>)".into()),
             chrome_id: None,
             ram_impact: "all_sites".into(),
+            pinned: true,
         }];
         let profs = vec![ChromeProfileInfo {
             dir_name: "Profile 1".into(),
@@ -3295,6 +4473,7 @@ mod tests {
             is_last_used: true,
         }];
         let html = extensions_html(&exts, &profs, false, "Loaded <ok>", &pal);
+        assert!(html.contains("Unpin from toolbar"));
         assert!(!html.contains("<script>Ext</script>"));
         assert!(html.contains("&lt;script&gt;Ext&lt;/script&gt;"));
         assert!(html.contains("Chrome (&lt;Work&gt;)"));
@@ -3304,7 +4483,18 @@ mod tests {
         assert!(html.contains("Loaded &lt;ok&gt;"));
         assert!(html.contains("color-scheme:dark"));
 
-        let s_html = settings_html(&Settings::default(), false, true, &profs, "Synced <ok>", &pal);
+        let s_html = settings_html(
+            &Settings::default(),
+            false,
+            true,
+            &profs,
+            "Synced <ok>",
+            &SafetyCheckReport {
+                engine_version: "Chromium/158.0".into(),
+                ..Default::default()
+            },
+            &pal,
+        );
         assert!(s_html.contains("rustchrome://settings"));
         assert!(s_html.contains("s-search-preset"));
         assert!(s_html.contains("s-hw"));
@@ -3323,7 +4513,18 @@ mod tests {
                 ..Default::default()
             },
         );
-        let p_html = settings_html(&perm_settings, false, true, &profs, "", &pal);
+        let p_html = settings_html(
+            &perm_settings,
+            false,
+            true,
+            &profs,
+            "",
+            &SafetyCheckReport {
+                engine_version: "Chromium/158.0".into(),
+                ..Default::default()
+            },
+            &pal,
+        );
         assert!(p_html.contains("Permissions &amp; Site Settings"));
         assert!(p_html.contains("meet.example"));
         assert!(p_html.contains("Reset permissions"));
@@ -3339,28 +4540,108 @@ mod tests {
         assert!(p_html.contains("Show downloads when they're done"));
         assert!(p_html.contains("Languages"));
         assert!(p_html.contains("Send Global Privacy Control (Sec-GPC: 1)"));
+        assert!(p_html.contains("Autofill and passwords"));
+        assert!(p_html.contains("Customize fonts"));
+        assert!(p_html.contains("Manage search engines and site search"));
+        assert!(p_html.contains("Always use secure connections (HTTPS-First Mode)"));
+        assert!(p_html.contains("Third-party cookies"));
+        assert!(p_html.contains("JavaScript"));
+        assert!(p_html.contains("Pop-ups &amp; redirects"));
         assert!(p_html.contains("Import filter list (.txt / hosts)"));
         assert!(p_html.contains("Memory Saver"));
         assert!(p_html.contains("Always keep these sites active"));
+        assert!(p_html.contains("Default browser"));
+        assert!(p_html.contains("Accessibility"));
+        assert!(p_html.contains("System"));
+        assert!(p_html.contains("Reset settings"));
+        assert!(p_html.contains("About rust-chrome"));
+        assert!(p_html.contains("Chromium/158.0"));
 
         let tm = tasks_html(
-            &[TaskTabEntry {
-                id: 1,
-                title: "Sleeping Site".into(),
-                url: "https://example.org/".into(),
-                active: false,
-                pinned: false,
-                audible: false,
-                loading: false,
-                sleeping: true,
-            }],
+            &[
+                TaskTabEntry {
+                    id: 1,
+                    title: "Sleeping Site".into(),
+                    url: "https://example.org/".into(),
+                    active: false,
+                    pinned: false,
+                    audible: false,
+                    loading: false,
+                    sleeping: true,
+                    mem_kb: None,
+                    is_split: false,
+                    group_name: "Research".into(),
+                },
+                TaskTabEntry {
+                    id: 2,
+                    title: "Active Tab".into(),
+                    url: "https://rust-lang.org/".into(),
+                    active: true,
+                    pinned: false,
+                    audible: false,
+                    loading: false,
+                    sleeping: false,
+                    mem_kb: Some(46_080),
+                    is_split: true,
+                    group_name: String::new(),
+                },
+            ],
             &[],
-            &[("rust-chrome.exe".into(), 100, 12_288)],
+            &[("rust-chrome.exe (Browser Shell)".into(), 100, 12_288)],
             &pal,
         );
         assert!(tm.contains("Task Manager"));
         assert!(tm.contains("Sleeping (~0 MB WebView)"));
+        assert!(tm.contains("45.0 MB"));
+        assert!(tm.contains("Research"));
+        assert!(tm.contains("Split"));
         assert!(tm.contains("Wake"));
+
+        let pw_page = passwords_html(
+            &[SavedCredential {
+                id: 1,
+                origin: "https://github.com".into(),
+                name: "GitHub".into(),
+                username: "alice".into(),
+                password: "secret".into(),
+                note: String::new(),
+                created_at: 1,
+                updated_at: 1,
+            }],
+            false,
+            None,
+            "Imported 1 account",
+            &pal,
+        );
+        assert!(pw_page.contains("Password Manager"));
+        assert!(pw_page.contains("Encrypted with Windows DPAPI"));
+        assert!(pw_page.contains("GitHub"));
+        assert!(pw_page.contains("Scan Downloads"));
+        assert!(pw_page.contains("Imported 1 account"));
+
+        let broken_settings = Settings {
+            adblock: false,
+            https_first: false,
+            ..Settings::default()
+        };
+        let safety_rep = compute_safety_check(&broken_settings, &[], &[], "Chromium/158.0");
+        assert!(!safety_rep.protections_ok);
+        let sc_html = settings_html(
+            &broken_settings,
+            false,
+            true,
+            &profs,
+            "",
+            &safety_rep,
+            &pal,
+        );
+        assert!(sc_html.contains("Safety check"));
+        assert!(sc_html.contains("Turn on protections"));
+
+        let fjs = find_bar_js(true, "#1a73e8");
+        assert!(fjs.contains("__rc_find_case"));
+        assert!(fjs.contains("Match case"));
+        assert!(fjs.contains("aria-pressed"));
 
         let s_restart = settings_html(
             &Settings {
@@ -3371,11 +4652,16 @@ mod tests {
             true,
             &profs,
             "",
+            &SafetyCheckReport {
+                engine_version: "Chromium/158.0".into(),
+                ..Default::default()
+            },
             &pal,
         );
         assert!(s_restart.contains("Restart rust-chrome"));
 
         let ntp = start_html(
+            false,
             false,
             &Settings {
                 theme_color: "purple".into(),
@@ -3386,6 +4672,9 @@ mod tests {
             &[],
             &pal,
         );
+        let guest_ntp = start_html(true, true, &Settings::default(), &profs, &[], &pal);
+        assert!(guest_ntp.contains("You\u{2019}re browsing as a Guest"));
+        assert!(!guest_ntp.contains("Customize Chrome"));
         assert!(ntp.contains("Search Bing or type a URL"));
         assert!(ntp.contains("Customize Chrome"));
         assert!(ntp.contains("Bring your Chrome profile here"));
@@ -3459,16 +4748,41 @@ mod tests {
                 title: "Yesterday Item".into(),
                 url: "https://example.org/y".into(),
                 visited_at: now.saturating_sub(86_400),
+                group: Some(crate::storage::TabGroup {
+                    name: "Research".into(),
+                    color: 1,
+                }),
             },
             crate::storage::HistoryEntry {
                 title: "<script>Today</script>".into(),
                 url: "https://example.com/today".into(),
                 visited_at: now.saturating_sub(60),
+                group: None,
             },
         ];
-        let h_html = history_html(&hist, &pal);
+        let cgroups = vec![crate::storage::ClosedGroup {
+            group: crate::storage::TabGroup {
+                name: "WorkTabs".into(),
+                color: 4,
+            },
+            tabs: vec![crate::storage::SessionTab {
+                url: "https://docs.rs/".into(),
+                title: "Docs.rs".into(),
+                pinned: false,
+                group: None,
+            }],
+            closed_at: now,
+            is_window: false,
+        }];
+        let h_html = history_html(&hist, &[], &cgroups, &pal);
         assert!(h_html.contains("Search history"));
         assert!(h_html.contains("Delete browsing data"));
+        assert!(h_html.contains("By date"));
+        assert!(h_html.contains("By group"));
+        assert!(h_html.contains("WorkTabs"));
+        assert!(h_html.contains("Restore group"));
+        assert!(h_html.contains("Research"));
+        assert!(h_html.contains("Open group"));
         assert!(h_html.contains("Newest first"));
         assert!(h_html.contains("Oldest first"));
         assert!(h_html.contains("Today"));
@@ -3514,7 +4828,12 @@ mod tests {
     #[test]
     fn shortcuts_and_help_pages_cover_all_registered_hotkeys() {
         let pal = compute_palette("light", "default", false);
-        let sc = shortcuts_html(&pal);
+        let mut s = Settings::default();
+        s.custom_shortcuts.insert("sleep_tab".into(), "Ctrl+Shift+M".into());
+        let sc = shortcuts_html(&s, &pal);
+        assert!(sc.contains("Customize shortcuts"));
+        assert!(sc.contains("data-sc-rebind=\"sleep_tab\""));
+        assert!(sc.contains(">M<"));
         for k in [
             ">T<",
             ">W<",
@@ -3557,5 +4876,26 @@ mod tests {
         let find = find_bar_js(true, "#1a73e8");
         assert!(find.contains("__rc_find_cnt"));
         assert!(find.contains("rc-find-cur"));
+    }
+
+    #[test]
+    fn profile_picker_html_renders_cards_and_escapes_names() {
+        let pal = compute_palette("dark", "blue", false);
+        let profs = vec![
+            Profile {
+                name: "Work".into(),
+                incognito: false,
+            },
+            Profile {
+                name: "<script>xss</script>".into(),
+                incognito: false,
+            },
+        ];
+        let html = profile_picker_html(&profs, "Work", true, &pal);
+        assert!(html.contains("Who&#8217;s using rust-chrome?"));
+        assert!(html.contains("data-prof=\"Work\""));
+        assert!(html.contains("Last used"));
+        assert!(!html.contains("<script>xss</script>"));
+        assert!(html.contains("&lt;script&gt;xss&lt;/script&gt;"));
     }
 }

@@ -324,6 +324,42 @@ pub const COSMETIC_JS: &str = r#"(function(){
   else { document.addEventListener('DOMContentLoaded', function(){ (document.head || document.documentElement).appendChild(s); }, {once:true}); }
 })();"#;
 
+pub const COOKIE_BANNER_COSMETIC_JS: &str = r#"(function(){
+  if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+  var id = '__rc_cookie_css';
+  if (document.getElementById(id)) return;
+  var sels = [
+    '#onetrust-consent-sdk', '#onetrust-banner-sdk', '.onetrust-pc-dark-filter',
+    '#CybotCookiebotDialog', '#CybotCookiebotDialogBodyUnderlay',
+    '.fc-consent-root', '.qc-cmp2-container', '#didomi-host', '.didomi-popup-container',
+    '[id^="sp_message_container"]', '#truste-consent-track', '.osano-cm-window',
+    '#cookie-law-info-bar', '#cmplz-cookiebanner-container', '#cookieConsent',
+    '.cc-window', '.cc-banner', '[aria-label*="cookie consent" i]',
+    '[class*="cookie-consent" i]', '[id*="cookie-consent" i]'
+  ];
+  var s = document.createElement('style');
+  s.id = id;
+  s.textContent = sels.join(',') + '{display:none!important;visibility:hidden!important;pointer-events:none!important;}';
+  var parent = document.head || document.documentElement;
+  if (parent) { parent.appendChild(s); }
+  else { document.addEventListener('DOMContentLoaded', function(){ (document.head || document.documentElement).appendChild(s); }, {once:true}); }
+  var unlock = function(){
+    try {
+      var found = document.querySelector(sels.slice(0, 12).join(','));
+      if (!found) return;
+      if (document.documentElement && getComputedStyle(document.documentElement).overflow === 'hidden') {
+        document.documentElement.style.setProperty('overflow', 'auto', 'important');
+      }
+      if (document.body && getComputedStyle(document.body).overflow === 'hidden') {
+        document.body.style.setProperty('overflow', 'auto', 'important');
+      }
+    } catch (_) {}
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', unlock, {once:true});
+  else unlock();
+  setTimeout(unlock, 900);
+})();"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,5 +427,7 @@ rustchrome.localhost
         assert!(eng.match_subresource("https://rustchrome.localhost/settings").is_none());
         assert!(eng.match_subresource("https://allow.example/").is_none());
         assert!(eng.custom_domains() >= 4);
+        assert!(COOKIE_BANNER_COSMETIC_JS.contains("__rc_cookie_css"));
+        assert!(COOKIE_BANNER_COSMETIC_JS.contains("#onetrust-consent-sdk"));
     }
 }
