@@ -60,6 +60,14 @@ pub enum Cmd {
     Theme,
     SetThemeMode(String),
     SetThemeColor(String),
+    SetThemePartColor {
+        part: String,
+        hex: String,
+    },
+    PickNtpWallpaper,
+    NtpWallpaperPicked(Option<String>),
+    SetNtpWallpaperColor(String),
+    ClearNtpWallpaper,
     Adblock,
     ToggleAdblockSite,
     RemoveAdblockException(String),
@@ -1133,6 +1141,22 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
         "theme" if trusted_internal => Cmd::Theme,
         "set_theme" if trusted_internal => Cmd::SetThemeMode(s.chars().take(16).collect()),
         "set_theme_color" if trusted_internal => Cmd::SetThemeColor(s.chars().take(32).collect()),
+        "set_theme_part" if trusted_internal => {
+            let hex = v
+                .get("h")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            Cmd::SetThemePartColor {
+                part: s.chars().take(16).collect(),
+                hex: hex.chars().take(9).collect(),
+            }
+        }
+        "ntp_wallpaper_pick" if trusted_internal => Cmd::PickNtpWallpaper,
+        "ntp_wallpaper_color" if trusted_internal => {
+            Cmd::SetNtpWallpaperColor(s.chars().take(9).collect())
+        }
+        "ntp_wallpaper_clear" if trusted_internal => Cmd::ClearNtpWallpaper,
         "adblock" if trusted_internal => Cmd::Adblock,
         "adblock_unpause" if trusted_internal => {
             Cmd::RemoveAdblockException(s.chars().take(256).collect())

@@ -11,7 +11,7 @@ use crate::storage::{
     Bookmark, ClosedGroup, DownloadEntry, DownloadStatus, HistoryEntry, NtpShortcut, Profile,
     SessionTab, Settings, TAB_GROUP_COLORS, TopSite,
 };
-use crate::theme::{THEME_PRESETS, ThemePalette, compute_palette};
+use crate::theme::{THEME_PRESETS, ThemePalette, compute_palette, sanitize_part_color};
 use crate::win_integration::query_default_browser_status;
 
 pub const SCHEME: &str = "rustchrome";
@@ -388,6 +388,105 @@ fn switch_css() -> &'static str {
   }
   input[type=checkbox].rc-tog:checked { background:var(--accent); }
   input[type=checkbox].rc-tog:checked::after { transform:translateX(16px); background:var(--accent-fg); }"#
+}
+
+const WALLPAPER_COLORS: &[(&str, &str)] = &[
+    ("#ffffff", "Snow"),
+    ("#f1f3f4", "Cloud"),
+    ("#fce8e6", "Blush"),
+    ("#fef7e0", "Sand"),
+    ("#e6f4ea", "Mint"),
+    ("#e8f0fe", "Sky"),
+    ("#e4e7eb", "Slate"),
+    ("#202124", "Charcoal"),
+    ("#1a2b3c", "Midnight"),
+    ("#0b3d2e", "Forest"),
+];
+
+fn ntp_wallpaper_data_url(settings: &Settings) -> Option<String> {
+    const MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let path = settings.ntp_wallpaper_image.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let mime = match path.rsplit('.').next().map(|e| e.to_ascii_lowercase()).as_deref() {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("gif") => "image/gif",
+        _ => return None,
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    Some(format!("data:{mime};base64,{}", crate::browser::encode_base64(&data)))
+}
+
+/// Inline `background-*` declarations for the New Tab page (image wins over color).
+fn ntp_wallpaper_style(settings: &Settings) -> String {
+    if let Some(data_url) = ntp_wallpaper_data_url(settings) {
+        return format!(
+            "background-image:url(\"{data_url}\");background-size:cover;background-position:center;background-repeat:no-repeat;"
+        );
+    }
+    let color = sanitize_part_color(&settings.ntp_wallpaper_color);
+    if color.is_empty() {
+        String::new()
+    } else {
+        format!("background-color:{color};")
+    }
+}
+
+fn render_wallpaper_swatches(current: &str) -> String {
+    let mut out = String::from("<div class=\"swatches\">");
+    let cur = sanitize_part_color(current);
+    for (hex, label) in WALLPAPER_COLORS {
+        let active = if cur.eq_ignore_ascii_case(hex) { " on" } else { "" };
+        out.push_str(&format!(
+            "<button class=\"swatch{active}\" data-wp=\"{hex}\" title=\"{label}\" style=\"background:{hex};\"></button>"
+        ));
+    }
+    let seed_esc = html_escape(if cur.is_empty() { "#f1f3f4" } else { &cur });
+    out.push_str(&format!(
+        "<label class=\"swatch-custom\" title=\"Custom wallpaper color\"><input type=\"color\" id=\"wp-custom\" value=\"{seed_esc}\"></label></div>"
+    ));
+    out
+}
+
+/// Per-chrome-part color controls: tab strip, toolbar and omnibox.
+fn render_part_color_pickers(settings: &Settings, pal: &ThemePalette) -> String {
+    let cur = |key: &str, fallback: &str| -> String {
+        settings
+            .theme_part_colors
+            .get(key)
+            .map(|s| sanitize_part_color(s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let strip = html_escape(&cur("strip", &pal.strip));
+    let toolbar = html_escape(&cur("toolbar", &pal.tb));
+    let omnibox = html_escape(&cur("omnibox", &pal.omni));
+    format!(
+        r#"<div class="part-colors">
+      <label class="pc-row"><span>Tab strip</span><input type="color" class="pc-inp" data-part="strip" value="{strip}"></label>
+      <label class="pc-row"><span>Toolbar</span><input type="color" class="pc-inp" data-part="toolbar" value="{toolbar}"></label>
+      <label class="pc-row"><span>Omnibox</span><input type="color" class="pc-inp" data-part="omnibox" value="{omnibox}"></label>
+      <button class="pc-reset-btn" id="pc-reset" style="width:100%;margin-top:2px;">Reset part colors</button>
+    </div>"#
+    )
+}
+
+fn part_color_css() -> &'static str {
+    r#".part-colors { display:flex; flex-direction:column; gap:8px; }
+  .pc-row { display:flex; align-items:center; justify-content:space-between; font-size:13px; color:var(--fg); }
+  .pc-inp { width:44px; height:26px; border:1px solid var(--bord); border-radius:8px; background:var(--omni); padding:2px; cursor:pointer; }
+  .pc-inp::-webkit-color-swatch-wrapper { padding:0; }
+  .pc-inp::-webkit-color-swatch { border:none; border-radius:5px; }
+  .pc-reset-btn { border:1px solid var(--bord); background:var(--omni); color:var(--fg); border-radius:18px; padding:7px 14px; font:12.5px system-ui,sans-serif; cursor:pointer; }
+  .pc-reset-btn:hover { background:var(--hover); }"#
 }
 
 const BRAND_LOGO_SVG: &str = include_str!("../assets/rust-chrome.svg");
@@ -1747,6 +1846,9 @@ pub fn settings_html(
     let vars = pal.css_vars();
     let swatches_style = swatch_css();
     let swatches_html = render_color_swatches(&s.theme_color, &pal.seed_hex);
+    let part_color_style = part_color_css();
+    let part_pickers_html = render_part_color_pickers(s, pal);
+    let wallpaper_swatches_html = render_wallpaper_swatches(&s.ntp_wallpaper_color);
     let home = html_escape(&s.home);
     let search_val = html_escape(&s.search_url);
     let light_on = if !pal.dark { " on" } else { "" };
@@ -2201,8 +2303,9 @@ pub fn settings_html(
   .sc-ok {{ color:#137333; font-weight:600; font-size:12.5px; }}
   .sc-warn {{ color:var(--warn-fg); font-weight:600; font-size:12.5px; }}
   {swatches_style}
+  {part_color_style}
 </style></head>
-<body>
+  <body>
   <header>
     <div><h1>Settings</h1><div class="sub">rustchrome://settings &middot; Chrome Profile Mirror, Appearance, Startup &amp; Privacy</div></div>
     <div class="search-box">{SVG_SEARCH}<input class="s-search" id="s-filter" placeholder="Search settings"></div>
@@ -2300,6 +2403,20 @@ pub fn settings_html(
         <div class="row">
           <span>Chrome color theme</span>
           {swatches_html}
+        </div>
+        <div class="row">
+          <span>Tab &amp; toolbar colors</span>
+          <div style="flex:1;max-width:420px;">{part_pickers_html}</div>
+        </div>
+        <div class="row">
+          <span>New Tab wallpaper</span>
+          <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-end;flex:1;max-width:420px;">
+            {wallpaper_swatches_html}
+            <div style="display:flex;gap:6px;">
+              <button class="btn" id="s-wp-pick">Upload from file</button>
+              <button class="btn" id="s-wp-clear">Remove wallpaper</button>
+            </div>
+          </div>
         </div>
         <div class="row"><span>Show home button</span><input type="checkbox" class="rc-tog" id="s-show-home" {show_home_checked}></div>
         <div class="row"><span>Show bookmarks bar</span><input type="checkbox" class="rc-tog" id="s-bmbar" {bmbar_checked}></div>
@@ -2523,6 +2640,24 @@ pub fn settings_html(
   }});
   const tcCustom = document.getElementById('tc-custom');
   if (tcCustom) tcCustom.onchange = () => post({{ c: 'set_theme_color', s: tcCustom.value }});
+  document.querySelectorAll('[data-part]').forEach(inp => {{
+    inp.onchange = () => post({{ c: 'set_theme_part', s: inp.getAttribute('data-part'), h: inp.value }});
+  }});
+  const pcReset = document.getElementById('pc-reset');
+  if (pcReset) pcReset.onclick = () => {{
+    post({{ c: 'set_theme_part', s: 'strip', h: '' }});
+    post({{ c: 'set_theme_part', s: 'toolbar', h: '' }});
+    post({{ c: 'set_theme_part', s: 'omnibox', h: '' }});
+  }};
+  document.querySelectorAll('[data-wp]').forEach(b => {{
+    b.onclick = () => post({{ c: 'ntp_wallpaper_color', s: b.getAttribute('data-wp') }});
+  }});
+  const sWpCustom = document.getElementById('wp-custom');
+  if (sWpCustom) sWpCustom.onchange = () => post({{ c: 'ntp_wallpaper_color', s: sWpCustom.value }});
+  const sWpPick = document.getElementById('s-wp-pick');
+  if (sWpPick) sWpPick.onclick = () => post({{ c: 'ntp_wallpaper_pick' }});
+  const sWpClear = document.getElementById('s-wp-clear');
+  if (sWpClear) sWpClear.onclick = () => post({{ c: 'ntp_wallpaper_clear' }});
   document.getElementById('s-google-login').onclick = () => post({{ c: 'nav', u: 'https://accounts.google.com' }});
   const dskBtn = document.getElementById('s-desktop-shortcut');
   if (dskBtn) dskBtn.onclick = () => post({{ c: 'create_desktop_shortcut' }});
@@ -3820,12 +3955,16 @@ pub fn start_html(
 ) -> String {
     let private_mode = incognito || guest;
     let vars = pal.css_vars();
+    let wallpaper_style = ntp_wallpaper_style(settings);
+    let wallpaper_swatches_html = render_wallpaper_swatches(&settings.ntp_wallpaper_color);
+    let part_pickers_html = render_part_color_pickers(settings, pal);
     let search_ph = html_escape(&format!(
         "Search {} or type a URL",
         crate::security::search_engine_name(&settings.search_url)
     ));
     let tiles_html = ntp_tiles_html(settings, sites, private_mode);
     let swatches_style = swatch_css();
+    let part_color_style = part_color_css();
     let switches_css = switch_css();
     let swatches_html = render_color_swatches(&settings.theme_color, &pal.seed_hex);
     let light_on = if !pal.dark { " on" } else { "" };
@@ -3950,6 +4089,18 @@ pub fn start_html(
       {swatches_html}
     </div>
     <div class="d-sec">
+      <div class="d-lbl">Tab &amp; toolbar colors</div>
+      {part_pickers_html}
+    </div>
+    <div class="d-sec">
+      <div class="d-lbl">Wallpaper</div>
+      {wallpaper_swatches_html}
+      <div style="display:flex;gap:6px;margin-top:9px;">
+        <button class="reset-btn" id="wp-pick" style="flex:1;">{SVG_FOLDER}<span style="margin-left:5px;">From file</span></button>
+        <button class="reset-btn" id="wp-clear" style="flex:1;">Remove</button>
+      </div>
+    </div>
+    <div class="d-sec">
       <div class="d-lbl">Toolbar &amp; Tabs</div>
       <label class="d-tog"><span>Show bookmarks bar</span><input type="checkbox" class="rc-tog" id="d-bmbar"{bmbar_on}></label>
       <label class="d-tog"><span>Show home button</span><input type="checkbox" class="rc-tog" id="d-home"{home_on}></label>
@@ -3992,6 +4143,7 @@ pub fn start_html(
     display:flex; flex-direction:column; align-items:center; justify-content:center; gap:24px;
     background:var(--ntp-bg); color:var(--fg); font:14px system-ui,"Segoe UI",Roboto,Arial,sans-serif;
     padding:48px 20px 64px; box-sizing:border-box; -webkit-font-smoothing:antialiased;
+    {wallpaper_style}
   }}
   .brand-hero {{ display:flex; align-items:center; gap:13px; user-select:none; margin-bottom:2px; }}
   .brand-mark {{ width:42px; height:42px; display:inline-flex; flex:0 0 auto; filter:drop-shadow(0 2px 6px rgba(0,0,0,.14)); }}
@@ -4111,10 +4263,11 @@ pub fn start_html(
   .ob-btn:hover {{ background:var(--hover); }}
   .ob-btn.pri {{ background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }}
   .ob-btn.ghost {{ border-color:transparent; background:transparent; color:var(--fg2); }}
-  {swatches_style}
-</style></head>
-<body>
-  <div class="logo">{logo_html}</div>
+   {swatches_style}
+   {part_color_style}
+ </style></head>
+ <body>
+   <div class="logo">{logo_html}</div>
   <form id="f" class="search-wrap">
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
     <input id="q" autofocus spellcheck="false" autocomplete="off" placeholder="{search_ph}">
@@ -4197,11 +4350,29 @@ pub fn start_html(
   document.querySelectorAll('[data-tc]').forEach(b => {{
     b.onclick = () => post({{ c: 'set_theme_color', s: b.getAttribute('data-tc') }});
   }});
-  const tcCustom = document.getElementById('tc-custom');
-  if (tcCustom) tcCustom.onchange = () => post({{ c: 'set_theme_color', s: tcCustom.value }});
-  const dBm = document.getElementById('d-bmbar');
-  if (dBm) dBm.onchange = () => post({{ c: 'bookmarks_bar' }});
-  const dHome = document.getElementById('d-home');
+   const tcCustom = document.getElementById('tc-custom');
+   if (tcCustom) tcCustom.onchange = () => post({{ c: 'set_theme_color', s: tcCustom.value }});
+   document.querySelectorAll('[data-wp]').forEach(b => {{
+     b.onclick = () => post({{ c: 'ntp_wallpaper_color', s: b.getAttribute('data-wp') }});
+   }});
+   const wpCustom = document.getElementById('wp-custom');
+   if (wpCustom) wpCustom.onchange = () => post({{ c: 'ntp_wallpaper_color', s: wpCustom.value }});
+   const wpPick = document.getElementById('wp-pick');
+   if (wpPick) wpPick.onclick = () => post({{ c: 'ntp_wallpaper_pick' }});
+   const wpClear = document.getElementById('wp-clear');
+   if (wpClear) wpClear.onclick = () => post({{ c: 'ntp_wallpaper_clear' }});
+   document.querySelectorAll('[data-part]').forEach(inp => {{
+     inp.onchange = () => post({{ c: 'set_theme_part', s: inp.getAttribute('data-part'), h: inp.value }});
+   }});
+   const pcReset = document.getElementById('pc-reset');
+   if (pcReset) pcReset.onclick = () => {{
+     post({{ c: 'set_theme_part', s: 'strip', h: '' }});
+     post({{ c: 'set_theme_part', s: 'toolbar', h: '' }});
+     post({{ c: 'set_theme_part', s: 'omnibox', h: '' }});
+   }};
+   const dBm = document.getElementById('d-bmbar');
+   if (dBm) dBm.onchange = () => post({{ c: 'bookmarks_bar' }});
+   const dHome = document.getElementById('d-home');
   if (dHome) dHome.onchange = () => post({{ c: 'show_home_btn' }});
   const dVt = document.getElementById('d-vtabs');
   if (dVt) dVt.onchange = () => post({{ c: 'vertical_tabs' }});
@@ -4780,6 +4951,23 @@ mod tests {
         assert!(ntp.contains("Images"));
         assert!(ntp.contains("Add shortcut"));
         assert!(ntp.contains("Restore default shortcuts"));
+        assert!(ntp.contains("data-part=\"strip\""), "part color pickers render on NTP");
+        assert!(ntp.contains("data-wp=\"#202124\""), "wallpaper swatches render on NTP");
+        assert!(ntp.contains("ntp_wallpaper_pick"), "wallpaper picker wired on NTP");
+        assert!(!ntp.contains("background-image:url(\"data:"), "no wallpaper by default");
+
+        let wp = start_html(
+            false,
+            false,
+            &Settings {
+                ntp_wallpaper_color: "#0b3d2e".into(),
+                ..Settings::default()
+            },
+            &profs,
+            &[],
+            &pal,
+        );
+        assert!(wp.contains("background-color:#0b3d2e;"), "wallpaper color applied to NTP body");
 
         let err = error_html(
             "https://bad.</script><script>alert(1)</script>.test/",

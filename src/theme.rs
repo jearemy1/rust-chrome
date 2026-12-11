@@ -95,6 +95,42 @@ impl ThemePalette {
     }
 }
 
+/// Valid, normalized hex color string (`#rrggbb`), or empty string when invalid.
+pub fn sanitize_part_color(raw: &str) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.len() == 7 && t.starts_with('#') && t[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        t
+    } else {
+        String::new()
+    }
+}
+
+/// Apply per-chrome-part color overrides (`strip`, `toolbar`, `omnibox`) on top of a
+/// computed palette. Invalid / unknown colors are ignored so the base palette stays intact.
+pub fn apply_part_overrides(pal: &ThemePalette, overrides: &std::collections::HashMap<String, String>) -> ThemePalette {
+    let mut p = pal.clone();
+    if let Some(h) = overrides.get("strip").map(|s| sanitize_part_color(s)).filter(|s| !s.is_empty()) {
+        p.strip = h;
+    }
+    if let Some(h) = overrides.get("toolbar").map(|s| sanitize_part_color(s)).filter(|s| !s.is_empty()) {
+        p.tb = h;
+    }
+    if let Some(h) = overrides.get("omnibox").map(|s| sanitize_part_color(s)).filter(|s| !s.is_empty()) {
+        p.omni = h;
+    }
+    p
+}
+
+impl ThemePalette {
+    /// Palette with per-part color overrides from user settings applied.
+    pub fn with_part_overrides(
+        &self,
+        overrides: &std::collections::HashMap<String, String>,
+    ) -> ThemePalette {
+        apply_part_overrides(self, overrides)
+    }
+}
+
 pub fn sanitize_theme_name(raw: &str) -> String {
     if raw.trim().eq_ignore_ascii_case("dark") {
         "dark".into()
@@ -336,6 +372,24 @@ mod tests {
         assert_eq!(sanitize_theme_color("#AA33FF"), "#aa33ff");
         assert_eq!(sanitize_theme_color("red; background:url(x)"), "default");
         assert_eq!(sanitize_theme_color("#12345"), "default");
+    }
+
+    #[test]
+    fn applies_and_sanitizes_part_overrides() {
+        assert_eq!(sanitize_part_color("#AABBCC"), "#aabbcc");
+        assert_eq!(sanitize_part_color("red"), "");
+        assert_eq!(sanitize_part_color("#12345"), "");
+        let base = compute_palette("light", "default", false);
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("strip".to_string(), "#123456".to_string());
+        overrides.insert("toolbar".to_string(), "not-a-color".to_string());
+        let mixed = base.with_part_overrides(&overrides);
+        assert_eq!(mixed.strip, "#123456");
+        assert_eq!(mixed.tb, base.tb);
+        assert_eq!(mixed.omni, base.omni);
+        // Resetting with an invalid value keeps the base palette intact.
+        let reset = base.with_part_overrides(&overrides);
+        assert_eq!(reset.omni, base.omni);
     }
 
     #[test]

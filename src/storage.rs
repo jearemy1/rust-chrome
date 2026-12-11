@@ -366,6 +366,12 @@ pub struct Settings {
     pub theme: String,
     #[serde(default = "default_theme_color")]
     pub theme_color: String,
+    #[serde(default)]
+    pub theme_part_colors: HashMap<String, String>,
+    #[serde(default)]
+    pub ntp_wallpaper_color: String,
+    #[serde(default)]
+    pub ntp_wallpaper_image: String,
     pub home: String,
     pub search_url: String,
     pub adblock: bool,
@@ -811,6 +817,9 @@ impl Default for Settings {
         Self {
             theme: "light".into(),
             theme_color: default_theme_color(),
+            theme_part_colors: HashMap::new(),
+            ntp_wallpaper_color: String::new(),
+            ntp_wallpaper_image: String::new(),
             home: "https://www.google.com".into(),
             search_url: "https://www.google.com/search?q={}".into(),
             adblock: true,

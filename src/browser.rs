@@ -80,7 +80,8 @@ use crate::win_integration::{
     register_default_browser_protocol, update_jump_list,
 };
 use crate::theme::{
-    THEME_PRESETS, ThemePalette, compute_palette, sanitize_theme_color, sanitize_theme_name,
+    THEME_PRESETS, ThemePalette, compute_palette, sanitize_part_color, sanitize_theme_color,
+    sanitize_theme_name,
 };
 use crate::ui::{side_panel_html, sidebar_html, ui_html};
 
@@ -1114,7 +1115,12 @@ fn mode_palette(settings: &Settings, incognito: bool, guest: bool) -> ThemePalet
     if guest {
         compute_palette("light", "default", false)
     } else {
-        compute_palette(&settings.theme, &settings.theme_color, incognito)
+        let pal = compute_palette(&settings.theme, &settings.theme_color, incognito);
+        if incognito {
+            pal
+        } else {
+            pal.with_part_overrides(&settings.theme_part_colors)
+        }
     }
 }
 
@@ -7005,6 +7011,63 @@ impl ApplicationHandler<Cmd> for App {
                 self.sync_all_ui();
                 return;
             }
+            Cmd::SetThemePartColor { part, hex } => {
+                if matches!(part.as_str(), "strip" | "toolbar" | "omnibox") {
+                    let hex = sanitize_part_color(&hex);
+                    if hex.is_empty() {
+                        self.settings.theme_part_colors.remove(&part);
+                    } else {
+                        self.settings.theme_part_colors.insert(part, hex);
+                    }
+                    self.persist_settings();
+                    self.apply_browser_theme();
+                    self.refresh_all_internal_pages();
+                    self.sync_all_ui();
+                }
+                return;
+            }
+            Cmd::PickNtpWallpaper => {
+                if !self.is_incognito()
+                    && let Some(proxy) = self.proxy.clone()
+                {
+                    pick_windows_path(
+                        "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'Images (*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif)|*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif'; $f.Title = 'Select New Tab wallpaper'; if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.FileName }",
+                        proxy,
+                        Cmd::NtpWallpaperPicked,
+                    );
+                }
+                return;
+            }
+            Cmd::NtpWallpaperPicked(Some(path)) => {
+                if !path.trim().is_empty() {
+                    self.settings.ntp_wallpaper_image = path;
+                    self.settings.ntp_wallpaper_color = String::new();
+                    self.persist_settings();
+                    self.refresh_all_internal_pages();
+                    self.sync_all_ui();
+                }
+                return;
+            }
+            Cmd::NtpWallpaperPicked(None) => return,
+            Cmd::SetNtpWallpaperColor(hex) => {
+                let hex = sanitize_part_color(&hex);
+                if !hex.is_empty() {
+                    self.settings.ntp_wallpaper_color = hex;
+                    self.settings.ntp_wallpaper_image = String::new();
+                    self.persist_settings();
+                    self.refresh_all_internal_pages();
+                    self.sync_all_ui();
+                }
+                return;
+            }
+            Cmd::ClearNtpWallpaper => {
+                self.settings.ntp_wallpaper_color = String::new();
+                self.settings.ntp_wallpaper_image = String::new();
+                self.persist_settings();
+                self.refresh_all_internal_pages();
+                self.sync_all_ui();
+                return;
+            }
             Cmd::Adblock => {
                 self.settings.adblock = !self.settings.adblock;
                 self.adblock_flag.store(self.settings.adblock, Ordering::Relaxed);
@@ -11832,7 +11895,7 @@ fn ext_url_matches(tab_url: &str, pattern: &str) -> bool {
     tab_url == pat
 }
 
-fn encode_base64(input: &[u8]) -> String {
+pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
