@@ -296,6 +296,8 @@ pub enum Cmd {
     TitleChanged(u64, String),
     FaviconChanged(u64, String),
     LoadStateChanged(u64, bool, String),
+    /// Shows a window that was created hidden (see `BrowserWindow::reveal_pending`).
+    RevealWindow(u64),
     AdBlocked(u64),
     DownloadStarted {
         id: u64,
@@ -492,6 +494,8 @@ pub enum Cmd {
         message: serde_json::Value,
     },
     ToggleCookieBanners,
+    ToggleFilterAutoUpdate,
+    UpdateFilterListsNow,
     CopyCleanLink,
     CaptureScreenshot {
         full_page: bool,
@@ -1389,6 +1393,8 @@ pub fn parse_content_cmd(tab: u64, source_uri: &str, body: &str) -> Option<Cmd> 
         "addr_fill_exec" if trusted_internal => Cmd::AddressAutofillExec(i),
         "addr_fill_dismiss" if trusted_internal => Cmd::AddressAutofillDismiss,
         "toggle_cookie_banners" if trusted_internal => Cmd::ToggleCookieBanners,
+        "toggle_filter_auto_update" if trusted_internal => Cmd::ToggleFilterAutoUpdate,
+        "update_filter_lists" if trusted_internal => Cmd::UpdateFilterListsNow,
         "copy_clean_link" if trusted_internal => Cmd::CopyCleanLink,
         "screenshot" if trusted_internal => Cmd::CaptureScreenshot {
             full_page: b,
@@ -1645,6 +1651,17 @@ mod tests {
             parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"remove_filter_list","s":"hosts.txt"}"#),
             Some(Cmd::RemoveFilterList(ref n)) if n == "hosts.txt"
         ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"toggle_filter_auto_update"}"#),
+            Some(Cmd::ToggleFilterAutoUpdate)
+        ));
+        assert!(matches!(
+            parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"update_filter_lists"}"#),
+            Some(Cmd::UpdateFilterListsNow)
+        ));
+        // Only the browser's own pages may change the setting or start downloads.
+        assert!(parse_content_cmd(1, "https://evil.example/", r#"{"c":"update_filter_lists"}"#).is_none());
+        assert!(parse_content_cmd(1, "https://evil.example/", r#"{"c":"toggle_filter_auto_update"}"#).is_none());
         assert!(matches!(
             parse_content_cmd(1, "https://rustchrome.localhost/settings", r#"{"c":"set_sleep_timeout","i":300}"#),
             Some(Cmd::SetSleepTimeout(300))

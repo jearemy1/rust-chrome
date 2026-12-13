@@ -527,6 +527,9 @@ struct BrowserWindow {
     was_maximized: bool,
     dpr: f64,
     last_ui_static_rev: Cell<u64>,
+    /// The window is created hidden so the user never sees the unpainted (black) frame;
+    /// it is shown when its first tab has loaded, or by a timer if that never happens.
+    reveal_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3577,7 +3580,7 @@ impl App {
         if let Ok(mut fe) = self.filter_engine.write() {
             *fe = FilterEngine::new();
         }
-        if !self.settings.filter_lists.is_empty()
+        if (self.settings.adblock || !self.settings.filter_lists.is_empty())
             && let Some(proxy) = self.proxy.clone()
         {
             spawn_filter_reload(
@@ -3585,6 +3588,7 @@ impl App {
                 None,
                 None,
                 String::new(),
+                self.feed_refresh(),
                 proxy,
             );
         }
@@ -4851,6 +4855,7 @@ impl App {
         };
         let attrs = Window::default_attributes()
             .with_title(title)
+            .with_visible(false)
             .with_decorations(false)
             .with_resizable(true)
             .with_window_icon(load_small_window_icon())
@@ -4871,6 +4876,7 @@ impl App {
         let dpr = window.scale_factor();
         let w = window.inner_size().to_logical::<f64>(dpr).width;
         let proxy = self.proxy.clone()?;
+        let reveal_proxy = proxy.clone();
         let tok = self.next_win_token;
         self.next_win_token += 1;
         let p = proxy.clone();
@@ -4955,6 +4961,7 @@ impl App {
             was_maximized: false,
             dpr,
             last_ui_static_rev: Cell::new(0),
+            reveal_pending: true,
         };
         if self.settings.vertical_tabs && !app_mode {
             let shortcuts = self.custom_shortcuts.clone();
@@ -4999,7 +5006,33 @@ impl App {
         self.sync_ui();
         self.layout();
         self.set_title();
+        // Both webviews exist now; give them a moment to paint their first frame before the
+        // window is shown. The timer also covers a page that never reports `loading == false`.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = reveal_proxy.send_event(Cmd::RevealWindow(tok));
+        });
         Some(tok)
+    }
+
+    fn feed_refresh(&self) -> FeedRefresh {
+        if self.settings.auto_update_filter_lists {
+            FeedRefresh::WhenStale
+        } else {
+            FeedRefresh::Never
+        }
+    }
+
+    fn reveal_window(&mut self, token: u64) {
+        if let Some(w) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.token == token && w.reveal_pending)
+        {
+            w.reveal_pending = false;
+            w.window.set_visible(true);
+            w.window.focus_window();
+        }
     }
 
     fn spawn_profile_picker_window(&mut self, event_loop: &ActiveEventLoop) -> Option<u64> {
@@ -5058,6 +5091,7 @@ impl App {
             was_maximized: false,
             dpr,
             last_ui_static_rev: Cell::new(0),
+            reveal_pending: false,
         };
         bw.apply_titlebar_blend(&self.settings);
         self.windows.push(bw);
@@ -5313,12 +5347,13 @@ impl ApplicationHandler<Cmd> for App {
             self.chrome_profiles = list_chrome_profiles();
         }
         self.sync_internal_state();
-        if !self.settings.filter_lists.is_empty() {
+        if self.settings.adblock || !self.settings.filter_lists.is_empty() {
             spawn_filter_reload(
                 &self.active_profile,
                 None,
                 None,
                 String::new(),
+                self.feed_refresh(),
                 proxy.clone(),
             );
         }
@@ -7444,6 +7479,7 @@ impl ApplicationHandler<Cmd> for App {
                         Some(std::path::PathBuf::from(src)),
                         None,
                         "Imported filter list".into(),
+                        self.feed_refresh(),
                         proxy,
                     );
                 }
@@ -7461,6 +7497,7 @@ impl ApplicationHandler<Cmd> for App {
                         None,
                         Some(name),
                         "Removed filter list".into(),
+                        self.feed_refresh(),
                         proxy,
                     );
                 }
@@ -9162,6 +9199,26 @@ impl ApplicationHandler<Cmd> for App {
                 }
                 return;
             }
+            Cmd::ToggleFilterAutoUpdate => {
+                self.settings.auto_update_filter_lists = !self.settings.auto_update_filter_lists;
+                self.persist_settings();
+                self.sync_internal_state();
+                self.refresh_route_pages("rustchrome://settings");
+                return;
+            }
+            Cmd::UpdateFilterListsNow => {
+                if let Some(proxy) = self.proxy.clone() {
+                    spawn_filter_reload(
+                        &self.active_profile,
+                        None,
+                        None,
+                        "Filter lists".into(),
+                        FeedRefresh::Now,
+                        proxy,
+                    );
+                }
+                return;
+            }
             Cmd::ToggleCookieBanners => {
                 self.settings.block_cookie_banners = !self.settings.block_cookie_banners;
                 self.cookie_banner_flag
@@ -9959,7 +10016,20 @@ impl ApplicationHandler<Cmd> for App {
                 self.sync_ui();
                 return;
             }
+            Cmd::RevealWindow(tok) => {
+                self.reveal_window(tok);
+                return;
+            }
             Cmd::LoadStateChanged(id, loading, url) => {
+                if !loading
+                    && let Some(tok) = self
+                        .windows
+                        .iter()
+                        .find(|w| w.reveal_pending && w.tabs.iter().any(|t| t.id == id))
+                        .map(|w| w.token)
+                {
+                    self.reveal_window(tok);
+                }
                 if let Some(t) = self.tab_mut(id) {
                     t.loading = loading;
                     if !url.is_empty() && url != "about:blank" {
@@ -12562,7 +12632,7 @@ fn build_tab_from_env(
                 .unwrap_or(false);
             if adblock_arc.load(Ordering::Relaxed)
                 && !site_paused
-                && let Some(matched) = filter_nav.read().ok().and_then(|fe| fe.match_subresource(&url))
+                && let Some(matched) = filter_nav.read().ok().and_then(|fe| fe.check_request(&url, &url, "document"))
             {
                 ad_nav.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut bd) = blocked_nav.lock()
@@ -12808,6 +12878,12 @@ fn build_tab_from_env(
         );
         attach_permission_handler(&wv, env.site_permissions.clone());
         attach_download_tracker(&wv, dl_track_path, dl_track_url, p_dl_prog);
+        attach_scriptlet_injection(
+            &wv,
+            env.adblock_flag.clone(),
+            env.adblock_exceptions.clone(),
+            filter_sub.clone(),
+        );
         attach_subresource_adblock(
             &wv,
             id,
@@ -12998,11 +13074,187 @@ fn spawn_process_mem_snapshot(proxy: EventLoopProxy<Cmd>) {
     });
 }
 
+/// EasyList and EasyPrivacy, cached on disk and re-downloaded after four days.
+/// Blocks on the network, so call it only from a worker thread.
+/// A remote file kept fresh in the profile's `filters-default` folder.
+struct DefaultFeed {
+    /// Shown in Settings.
+    label: &'static str,
+    name: &'static str,
+    url: &'static str,
+    max_age: std::time::Duration,
+    /// Rejects error pages so a bad download never replaces a good copy.
+    valid: fn(&str) -> bool,
+}
+
+const FOUR_DAYS: std::time::Duration = std::time::Duration::from_secs(4 * 24 * 60 * 60);
+
+fn is_filter_list(text: &str) -> bool {
+    text.starts_with("[Adblock") || text.starts_with("! Title:")
+}
+
+fn is_scriptlet_resources(text: &str) -> bool {
+    text.starts_with('[') && text.contains("\"content\"")
+}
+
+const DEFAULT_LISTS: [DefaultFeed; 4] = [
+    DefaultFeed {
+        label: "EasyList",
+        name: "easylist.txt",
+        url: "https://easylist.to/easylist/easylist.txt",
+        max_age: FOUR_DAYS,
+        valid: is_filter_list,
+    },
+    DefaultFeed {
+        label: "EasyPrivacy",
+        name: "easyprivacy.txt",
+        url: "https://easylist.to/easylist/easyprivacy.txt",
+        max_age: FOUR_DAYS,
+        valid: is_filter_list,
+    },
+    // uBlock Origin's lists carry the `##+js(...)` scriptlet rules (e.g. YouTube ads).
+    DefaultFeed {
+        label: "uBlock filters",
+        name: "ubo-filters.txt",
+        url: "https://ublockorigin.github.io/uAssets/filters/filters.min.txt",
+        max_age: FOUR_DAYS,
+        valid: is_filter_list,
+    },
+    // Fixes for sites that changed overnight; the list itself expires after 12 hours.
+    DefaultFeed {
+        label: "uBlock quick fixes",
+        name: "ubo-quick-fixes.txt",
+        url: "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt",
+        max_age: std::time::Duration::from_secs(12 * 60 * 60),
+        valid: is_filter_list,
+    },
+];
+
+/// The scriptlets (`json-prune`, `set-constant`, ...) those rules call, already assembled
+/// by Brave's adblock-rust project. uBlock Origin's own source is not in a format the
+/// engine can read.
+const SCRIPTLET_FEED: DefaultFeed = DefaultFeed {
+    label: "Scriptlets (Brave)",
+    name: "brave-resources.json",
+    url: "https://raw.githubusercontent.com/brave/adblock-rust/master/data/brave/brave-resources.json",
+    max_age: FOUR_DAYS,
+    valid: is_scriptlet_resources,
+};
+
+/// How a filter reload treats the downloaded default lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FeedRefresh {
+    /// Download the lists that are missing or stale (the default).
+    WhenStale,
+    /// Only use what is on disk (auto-update turned off).
+    Never,
+    /// Download every list now ("Update now").
+    Now,
+}
+
+/// The feed's text from disk, downloading it first when `refresh` asks for it.
+fn fetch_default_feed(dir: &Path, feed: &DefaultFeed, refresh: FeedRefresh) -> Option<String> {
+    let dest = dir.join(feed.name);
+    let fresh = std::fs::metadata(&dest)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < feed.max_age);
+    let download = match refresh {
+        FeedRefresh::WhenStale => !fresh,
+        FeedRefresh::Never => false,
+        FeedRefresh::Now => true,
+    };
+    if download {
+        // Several reloads can overlap, so each download gets its own temp file.
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{}.{}-{n}.tmp", feed.name, std::process::id()));
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:RC_LIST_URL -OutFile $env:RC_LIST_DST -TimeoutSec 45 -UseBasicParsing",
+        ])
+        .env("RC_LIST_URL", feed.url)
+        .env("RC_LIST_DST", &tmp);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        // Keep the old copy unless the download really is what we asked for.
+        if cmd.output().is_ok_and(|o| o.status.success())
+            && std::fs::read_to_string(&tmp).is_ok_and(|t| (feed.valid)(&t))
+        {
+            let _ = std::fs::rename(&tmp, &dest);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::read_to_string(&dest).ok()
+}
+
+fn load_default_filter_lists(dir: &Path, refresh: FeedRefresh) -> Vec<String> {
+    let _ = std::fs::create_dir_all(dir);
+    DEFAULT_LISTS
+        .iter()
+        .filter_map(|feed| fetch_default_feed(dir, feed, refresh))
+        .collect()
+}
+
+fn load_scriptlet_resources(dir: &Path, refresh: FeedRefresh) -> Option<String> {
+    let _ = std::fs::create_dir_all(dir);
+    fetch_default_feed(dir, &SCRIPTLET_FEED, refresh)
+}
+
+fn all_default_feeds() -> impl Iterator<Item = &'static DefaultFeed> {
+    DEFAULT_LISTS.iter().chain(std::iter::once(&SCRIPTLET_FEED))
+}
+
+/// One downloaded list as Settings shows it.
+pub(crate) struct FeedStatus {
+    pub label: &'static str,
+    pub host: String,
+    /// When the saved copy was last written; `None` if it was never downloaded.
+    pub updated: Option<std::time::SystemTime>,
+}
+
+pub(crate) fn default_feed_status(profile: &str) -> Vec<FeedStatus> {
+    let dir = filters_dir_for(profile).with_file_name("filters-default");
+    all_default_feeds()
+        .map(|feed| FeedStatus {
+            label: feed.label,
+            host: host_of(feed.url),
+            updated: std::fs::metadata(dir.join(feed.name)).and_then(|m| m.modified()).ok(),
+        })
+        .collect()
+}
+
+/// The message for "Update now": how many lists really came down since `started`.
+fn feed_update_status(dir: &Path, started: std::time::SystemTime) -> String {
+    let total = all_default_feeds().count();
+    let fresh = all_default_feeds()
+        .filter(|feed| {
+            std::fs::metadata(dir.join(feed.name))
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= started)
+        })
+        .count();
+    if fresh == total {
+        format!("Filter lists updated ({fresh} of {total} downloaded)")
+    } else if fresh == 0 {
+        "Could not download the filter lists (offline?); the saved copies are still in use".into()
+    } else {
+        format!("Filter lists partly updated ({fresh} of {total} downloaded); the rest keep their saved copies")
+    }
+}
+
 fn spawn_filter_reload(
     profile: &str,
     import_path: Option<std::path::PathBuf>,
     remove_name: Option<String>,
     status_prefix: String,
+    refresh: FeedRefresh,
     proxy: EventLoopProxy<Cmd>,
 ) {
     let dir = filters_dir_for(profile);
@@ -13052,11 +13304,22 @@ fn spawn_filter_reload(
                 texts.push(content);
             }
         }
-        let engine = FilterEngine::from_custom_texts(&texts);
+        let defaults_dir = dir.with_file_name("filters-default");
+        let started = std::time::SystemTime::now();
+        texts.extend(load_default_filter_lists(&defaults_dir, refresh));
+        let scriptlets = load_scriptlet_resources(&defaults_dir, refresh);
+        let engine = FilterEngine::from_sources(&texts, scriptlets.as_deref());
         let status = if status_prefix.is_empty() {
             String::new()
+        } else if refresh == FeedRefresh::Now {
+            feed_update_status(&defaults_dir, started)
         } else {
-            format!("{status_prefix} ({} custom domains active)", engine.custom_domains())
+            format!(
+                "{status_prefix} ({} custom domains, {} rules, {} scriptlets active)",
+                engine.custom_domains(),
+                engine.custom_rules(),
+                engine.scriptlet_resources()
+            )
         };
         let _ = proxy.send_event(Cmd::FilterEngineReady {
             engine,
@@ -14064,6 +14327,174 @@ fn attach_download_tracker(
     }
 }
 
+/// Runs the lists' scriptlets (`##+js(...)`, e.g. YouTube ad removal) before a page's own
+/// scripts. WebView2 only takes document-start scripts for the whole tab, so every
+/// navigation registers the script computed for its URL: top-level navigations replace
+/// everything, and each new embedded frame host adds its own. Every script checks
+/// `location.hostname`, so it only runs in the frames it was written for.
+#[cfg(target_os = "windows")]
+fn attach_scriptlet_injection(
+    wv: &WebView,
+    adblock_flag: Arc<AtomicBool>,
+    adblock_exceptions: Arc<Mutex<HashSet<String>>>,
+    filter_engine: Arc<RwLock<FilterEngine>>,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+    use webview2_com::{
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler, NavigationStartingEventHandler, take_pwstr,
+    };
+    use windows_core::{HSTRING, PWSTR};
+
+    struct Slot {
+        /// Bumped per top-level navigation so a slow registration can tell it is out of date.
+        generation: u64,
+        /// The site is paused or adblock is off: its embedded frames get nothing either.
+        suppressed: bool,
+        /// Host -> registration id. `None` while pending, or for a host that needs no script.
+        hosts: HashMap<String, Option<HSTRING>>,
+    }
+
+    /// Registers the script for `host` unless this page already has an entry for it.
+    fn register_scriptlet(
+        core: &ICoreWebView2,
+        slot: &Arc<Mutex<Slot>>,
+        engine: &Arc<RwLock<FilterEngine>>,
+        uri: &str,
+        host: &str,
+    ) {
+        let generation = {
+            let Ok(mut s) = slot.lock() else { return };
+            if s.suppressed || s.hosts.contains_key(host) {
+                return;
+            }
+            s.hosts.insert(host.to_string(), None);
+            s.generation
+        };
+        let script = engine
+            .read()
+            .map(|fe| fe.injected_script(uri))
+            .unwrap_or_default();
+        if script.is_empty() {
+            return;
+        }
+        let host_js = serde_json::to_string(host).unwrap_or_else(|_| "\"\"".into());
+        let js = format!("(function(){{if(location.hostname!=={host_js})return;\n{script}\n}})();");
+        let slot_done = slot.clone();
+        let core_done = core.clone();
+        let host_done = host.to_string();
+        unsafe {
+            let _ = core.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(js),
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    move |res, id| {
+                        if res.is_ok() {
+                            let id = HSTRING::from(id);
+                            let current = slot_done
+                                .lock()
+                                .map(|mut s| {
+                                    let current = s.generation == generation;
+                                    if current {
+                                        s.hosts.insert(host_done.clone(), Some(id.clone()));
+                                    }
+                                    current
+                                })
+                                .unwrap_or(false);
+                            if !current {
+                                let _ = core_done.RemoveScriptToExecuteOnDocumentCreated(&id);
+                            }
+                        }
+                        Ok(())
+                    },
+                )),
+            );
+        }
+    }
+
+    let slot = Arc::new(Mutex::new(Slot {
+        generation: 0,
+        suppressed: false,
+        hosts: HashMap::new(),
+    }));
+    let core = wv.webview();
+    let (core_nav, slot_nav, engine_nav) = (core.clone(), slot.clone(), filter_engine.clone());
+    let (core_frame, slot_frame, engine_frame) = (core.clone(), slot.clone(), filter_engine);
+    let mut tok: i64 = 0;
+    unsafe {
+        let _ = core.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args_opt| {
+                let Some(args) = args_opt else {
+                    return Ok(());
+                };
+                let mut uri_p = PWSTR::null();
+                if args.Uri(&mut uri_p).is_err() {
+                    return Ok(());
+                }
+                let uri = take_pwstr(uri_p);
+                let host = host_of(&uri);
+                let site_paused = adblock_exceptions
+                    .lock()
+                    .map(|ex| host_is_whitelisted(&host, &ex))
+                    .unwrap_or(false);
+                let suppressed = !adblock_flag.load(Ordering::Relaxed) || site_paused;
+                let stale: Vec<HSTRING> = match slot_nav.lock() {
+                    Ok(mut s) => {
+                        s.generation += 1;
+                        s.suppressed = suppressed;
+                        s.hosts.drain().filter_map(|(_, id)| id).collect()
+                    }
+                    Err(_) => return Ok(()),
+                };
+                for id in stale {
+                    let _ = core_nav.RemoveScriptToExecuteOnDocumentCreated(&id);
+                }
+                register_scriptlet(&core_nav, &slot_nav, &engine_nav, &uri, &host);
+                Ok(())
+            })),
+            &mut tok,
+        );
+        let mut frame_tok: i64 = 0;
+        let _ = core.add_FrameNavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args_opt| {
+                let Some(args) = args_opt else {
+                    return Ok(());
+                };
+                let mut uri_p = PWSTR::null();
+                if args.Uri(&mut uri_p).is_err() {
+                    return Ok(());
+                }
+                let uri = take_pwstr(uri_p);
+                let host = host_of(&uri);
+                if !host.is_empty() {
+                    register_scriptlet(&core_frame, &slot_frame, &engine_frame, &uri, &host);
+                }
+                Ok(())
+            })),
+            &mut frame_tok,
+        );
+    }
+}
+
+/// A 200 response carrying a `$redirect=` replacement, for pages that need the script or
+/// image to exist. Cross-origin headers are set so it works from `fetch` and under COEP
+/// whatever the blocked server would have said.
+#[cfg(target_os = "windows")]
+fn replacement_response(
+    env: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+    replacement: &crate::adblock::Replacement,
+) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceResponse> {
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows_core::HSTRING;
+    unsafe {
+        let stream = SHCreateMemStream(Some(&replacement.body))?;
+        let headers = HSTRING::from(format!(
+            "Content-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\nCache-Control: no-store",
+            replacement.mime
+        ));
+        env.CreateWebResourceResponse(&stream, 200, &HSTRING::from("OK"), &headers)
+            .ok()
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::too_many_arguments)]
 fn attach_subresource_adblock(
@@ -14084,6 +14515,12 @@ fn attach_subresource_adblock(
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_2, ICoreWebView2_22,
     };
     use webview2_com::{DOMContentLoadedEventHandler, WebResourceRequestedEventHandler, take_pwstr};
@@ -14097,6 +14534,7 @@ fn attach_subresource_adblock(
             let cb_flag_dom = cookie_banner_flag.clone();
             let gpc_dom = gpc_flag.clone();
             let paused_dom = ad_paused.clone();
+            let engine_dom = filter_engine.clone();
             let mut dom_tok: i64 = 0;
             let _ = core2.add_DOMContentLoaded(
                 &DOMContentLoadedEventHandler::create(Box::new(move |wv_opt, _| {
@@ -14110,6 +14548,34 @@ fn attach_subresource_adblock(
                     if ad_flag_dom.load(Ordering::Relaxed) && !paused_dom.load(Ordering::Relaxed) {
                         let script = HSTRING::from(COSMETIC_JS);
                         let _ = c.ExecuteScript(&script, None);
+                        let mut p = PWSTR::null();
+                        if c.Source(&mut p).is_ok() {
+                            let page = take_pwstr(p);
+                            let css = engine_dom
+                                .read()
+                                .map(|fe| fe.cosmetic_css(&page))
+                                .unwrap_or_default();
+                            if !css.is_empty()
+                                && let Ok(css_js) = serde_json::to_string(&css)
+                            {
+                                let js = format!(
+                                    "(function(){{var s=document.createElement('style');s.textContent={css_js};(document.head||document.documentElement).appendChild(s);}})();"
+                                );
+                                let _ = c.ExecuteScript(&HSTRING::from(js), None);
+                            }
+                            let procedural = engine_dom
+                                .read()
+                                .map(|fe| fe.procedural_filters(&page))
+                                .unwrap_or_default();
+                            if !procedural.is_empty() {
+                                let js = format!(
+                                    "({})([{}]);",
+                                    crate::adblock::PROCEDURAL_RUNTIME_JS,
+                                    procedural.join(",")
+                                );
+                                let _ = c.ExecuteScript(&HSTRING::from(js), None);
+                            }
+                        }
                     }
                     if cb_flag_dom.load(Ordering::Relaxed) && !paused_dom.load(Ordering::Relaxed) {
                         let script = HSTRING::from(COOKIE_BANNER_COSMETIC_JS);
@@ -14190,12 +14656,41 @@ fn attach_subresource_adblock(
                 if !adblock_flag.load(Ordering::Relaxed) || ad_paused.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                if let Some(matched) = filter_engine
+                let page_host = tab_host.lock().map(|h| h.clone()).unwrap_or_default();
+                let source = if page_host.is_empty() {
+                    uri.clone()
+                } else {
+                    format!("https://{page_host}/")
+                };
+                let request_type = match res_ctx {
+                    // Same host as the tab: the page itself, not an embedded frame.
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT if host_of(&uri) == page_host => "document",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "sub_frame",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                    | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xmlhttprequest",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_CSP_VIOLATION_REPORT => "csp_report",
+                    _ => "other",
+                };
+                if let Some(blocked) = filter_engine
                     .read()
                     .ok()
-                    .and_then(|fe| fe.match_subresource(&uri))
+                    .and_then(|fe| fe.check_resource(&uri, &source, request_type))
                 {
-                    if let Ok(resp) = env.CreateWebResourceResponse(None, 403, &status, &headers) {
+                    let matched = blocked.host;
+                    let replaced = blocked
+                        .replacement
+                        .as_ref()
+                        .and_then(|r| replacement_response(&env, r));
+                    let response = replaced
+                        .or_else(|| env.CreateWebResourceResponse(None, 403, &status, &headers).ok());
+                    if let Some(resp) = response {
                         let _ = args.SetResponse(&resp);
                     }
                     if let Ok(mut bd) = blocked_domains.lock()
@@ -16036,5 +16531,30 @@ mod tests {
         let (_, _, w_nan, h_nan) = clamp_ext_popup_bounds(1280.0, 820.0, 90.0, f64::NAN, f64::INFINITY);
         assert!((w_nan - 360.0).abs() < 1e-6);
         assert!((h_nan - 480.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn feeds_are_not_downloaded_when_auto_update_is_off() {
+        let dir = std::env::temp_dir().join(format!("rc-feed-never-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Nothing saved and downloads off: nothing is fetched and nothing is written.
+        for feed in all_default_feeds() {
+            assert!(fetch_default_feed(&dir, feed, FeedRefresh::Never).is_none(), "{}", feed.name);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // A saved copy keeps being used.
+        std::fs::write(dir.join(DEFAULT_LISTS[0].name), "[Adblock Plus]\n||ads.example^\n").unwrap();
+        assert!(fetch_default_feed(&dir, &DEFAULT_LISTS[0], FeedRefresh::Never).is_some_and(|t| t.contains("ads.example")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_default_feed_has_a_label_and_a_host() {
+        for feed in all_default_feeds() {
+            assert!(!feed.label.is_empty(), "{}", feed.name);
+            assert!(!host_of(feed.url).is_empty(), "{}", feed.url);
+        }
+        assert_eq!(all_default_feeds().count(), 5);
     }
 }

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# Brave adblock engine. `single-thread` is left off so the engine stays Send + Sync.
+# `css-validation` is what makes the parser understand procedural selectors (`:has-text()` ...);
+# without it those rules are silently dropped.
+adblock = { version = "0.13.7", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "css-validation"] }
+base64 = "0.23"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 url = "2.5"

@@ -213,6 +213,9 @@ pub fn handle_protocol_request(
                 passwords_html(&creds, inco, scan.as_ref(), &status, &pal)
             }
             "settings" => {
+                let feeds = crate::browser::default_feed_status(
+                    &guard.as_ref().map(|s| s.active_profile.clone()).unwrap_or_default(),
+                );
                 let (st, inco, env_hw, profs, sync_st, eng_ver, pws, exts) = guard
                     .map(|s| {
                         (
@@ -239,7 +242,7 @@ pub fn handle_protocol_request(
                         )
                     });
                 let safety = compute_safety_check(&st, &pws, &exts, &eng_ver);
-                settings_html(&st, inco, env_hw, &profs, &sync_st, &safety, &pal)
+                settings_html(&st, inco, env_hw, &profs, &sync_st, &safety, &pal, &feeds)
             }
             "extensions" => {
                 let (exts, profs, inco, status) = guard
@@ -1834,6 +1837,19 @@ pub fn compute_safety_check(
     }
 }
 
+/// "just now", "5 minutes ago", "3 hours ago", "2 days ago".
+fn human_age(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match secs {
+        0..60 => "just now".into(),
+        60..3_600 => plural(secs / 60, "minute"),
+        3_600..172_800 => plural(secs / 3_600, "hour"),
+        _ => plural(secs / 86_400, "day"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn settings_html(
     s: &Settings,
     incognito: bool,
@@ -1842,6 +1858,7 @@ pub fn settings_html(
     sync_status: &str,
     safety: &SafetyCheckReport,
     pal: &ThemePalette,
+    feeds: &[crate::browser::FeedStatus],
 ) -> String {
     let vars = pal.css_vars();
     let swatches_style = swatch_css();
@@ -2028,6 +2045,20 @@ pub fn settings_html(
     }
     if filter_rows.is_empty() {
         filter_rows = "<div class=\"muted\">No custom hosts/domain lists imported yet.</div>".into();
+    }
+    let feed_auto_checked = if s.auto_update_filter_lists { "checked" } else { "" };
+    let now = std::time::SystemTime::now();
+    let mut feed_rows = String::new();
+    for f in feeds {
+        let age = match f.updated {
+            Some(t) => format!("updated {}", human_age(now.duration_since(t).unwrap_or_default())),
+            None => "not downloaded yet".into(),
+        };
+        feed_rows.push_str(&format!(
+            "<div class=\"ex-row\"><span><b>{}</b> <span class=\"muted\">{}</span></span><span class=\"muted\">{age}</span></div>",
+            html_escape(f.label),
+            html_escape(&f.host)
+        ));
     }
     let mut sleep_opts = String::new();
     for (secs, label) in [
@@ -2504,6 +2535,15 @@ pub fn settings_html(
         <div class="row"><span>Secure DNS provider</span><select class="inp" id="s-doh-provider">{doh_opts}</select></div>
         <div class="row">
           <div>
+            <div>Update adblock lists automatically</div>
+            <div class="muted">Downloads the lists below from easylist.to, ublockorigin.github.io and raw.githubusercontent.com. When off, the saved copies stay in use and slowly go out of date, so new ads (YouTube included) can get through.</div>
+          </div>
+          <input type="checkbox" class="rc-tog" id="s-feed-auto" {feed_auto_checked}>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">{feed_rows}</div>
+        <div class="row"><span class="muted">Download every list now, even when auto-update is off.</span><button class="btn" id="s-feed-update">Update now</button></div>
+        <div class="row">
+          <div>
             <div>Local filter lists (hosts / Adblock domains)</div>
             <div class="muted">{total_filter_rules} active domains (built-in + custom)</div>
           </div>
@@ -2727,6 +2767,10 @@ pub fn settings_html(
   document.getElementById('s-tp').onchange = () => post({{ c: 'toggle_tp_block' }});
   const sCb = document.getElementById('s-cookie-banners');
   if (sCb) sCb.onchange = () => post({{ c: 'toggle_cookie_banners' }});
+  const sFeedAuto = document.getElementById('s-feed-auto');
+  if (sFeedAuto) sFeedAuto.onchange = () => post({{ c: 'toggle_filter_auto_update' }});
+  const sFeedUpd = document.getElementById('s-feed-update');
+  if (sFeedUpd) sFeedUpd.onclick = () => {{ sFeedUpd.disabled = true; sFeedUpd.textContent = 'Updating...'; post({{ c: 'update_filter_lists' }}); }};
   const sDoh = document.getElementById('s-doh');
   if (sDoh) sDoh.onchange = () => post({{ c: 'toggle_doh' }});
   const sDohProv = document.getElementById('s-doh-provider');
@@ -4761,6 +4805,7 @@ mod tests {
                 ..Default::default()
             },
             &pal,
+            &[],
         );
         assert!(s_html.contains("rustchrome://settings"));
         assert!(s_html.contains("s-search-preset"));
@@ -4791,6 +4836,7 @@ mod tests {
                 ..Default::default()
             },
             &pal,
+            &[],
         );
         assert!(p_html.contains("Permissions &amp; Site Settings"));
         assert!(p_html.contains("meet.example"));
@@ -4901,6 +4947,7 @@ mod tests {
             "",
             &safety_rep,
             &pal,
+            &[],
         );
         assert!(sc_html.contains("Safety check"));
         assert!(sc_html.contains("Turn on protections"));
@@ -4924,6 +4971,7 @@ mod tests {
                 ..Default::default()
             },
             &pal,
+            &[],
         );
         assert!(s_restart.contains("Restart rust-chrome"));
 
@@ -5227,5 +5275,35 @@ mod tests {
         assert!(html.contains("data-grp-toggle"));
         assert!(html.contains("1 sites &middot; 1 visits"));
         assert!(html.contains("h-grp-card collapsed"));
+    }
+
+    #[test]
+    fn human_age_reads_naturally() {
+        use std::time::Duration;
+        assert_eq!(human_age(Duration::from_secs(5)), "just now");
+        assert_eq!(human_age(Duration::from_secs(60)), "1 minute ago");
+        assert_eq!(human_age(Duration::from_secs(150)), "2 minutes ago");
+        assert_eq!(human_age(Duration::from_secs(3 * 3_600)), "3 hours ago");
+        assert_eq!(human_age(Duration::from_secs(47 * 3_600)), "47 hours ago");
+        assert_eq!(human_age(Duration::from_secs(2 * 86_400)), "2 days ago");
+    }
+
+    #[test]
+    fn settings_page_lists_feeds_and_the_auto_update_switch() {
+        let feeds = [
+            crate::browser::FeedStatus { label: "EasyList", host: "easylist.to".into(), updated: Some(std::time::SystemTime::now()) },
+            crate::browser::FeedStatus { label: "uBlock <filters>", host: "ublockorigin.github.io".into(), updated: None },
+        ];
+        let mut s = Settings::default();
+        assert!(s.auto_update_filter_lists, "auto-update is on by default");
+        let pal = compute_palette("light", "default", false);
+        let html = settings_html(&s, false, true, &[], "", &SafetyCheckReport::default(), &pal, &feeds);
+        assert!(html.contains("id=\"s-feed-auto\" checked"));
+        assert!(html.contains("EasyList") && html.contains("updated just now"));
+        assert!(html.contains("uBlock &lt;filters&gt;") && html.contains("not downloaded yet"));
+        assert!(html.contains("toggle_filter_auto_update") && html.contains("update_filter_lists"));
+        s.auto_update_filter_lists = false;
+        let off = settings_html(&s, false, true, &[], "", &SafetyCheckReport::default(), &pal, &feeds);
+        assert!(!off.contains("id=\"s-feed-auto\" checked"));
     }
 }

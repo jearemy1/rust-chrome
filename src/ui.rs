@@ -80,7 +80,7 @@ pub fn ui_html() -> String {
     border-radius:10px 10px 0 0; color:var(--fg2); flex:0 1 auto; cursor:default;
     background-image:linear-gradient(var(--bord), var(--bord));
     background-size:1px 16px; background-position:right center; background-repeat:no-repeat;
-    transition:background-color .12s ease, color .12s ease;
+    transition:background-color .12s ease, color .12s ease, height .12s ease, margin-bottom .12s ease, border-radius .12s ease;
   }
   .tab:has(+ .tab.active), .tab:has(+ .tab:hover), .tab:last-of-type { background-image:none; }
   .tab:hover { background-color:var(--tab-hov); background-image:none; color:var(--fg); border-radius:10px; height:30px; margin-bottom:2px; }
@@ -98,6 +98,16 @@ pub fn ui_html() -> String {
     right:-8px; background:radial-gradient(circle at 100% 0, transparent 8px, var(--tb) 8.2px);
   }
   .tab.pin { min-width:40px; max-width:40px; padding:0; justify-content:center; }
+  /* Opening and closing grow/shrink the tab. The `from`/`to` frame animates to/from the tab's own size. */
+  @keyframes rc-tab-in { from { max-width:0; min-width:0; padding-left:0; padding-right:0; opacity:0; } }
+  @keyframes rc-tab-out { to { max-width:0; min-width:0; padding-left:0; padding-right:0; opacity:0; } }
+  .tab.entering { animation:rc-tab-in .18s cubic-bezier(.2,.8,.2,1) backwards; }
+  .tab.leaving { animation:rc-tab-out .16s cubic-bezier(.4,0,1,1) forwards; pointer-events:none; overflow:hidden; }
+  @media (prefers-reduced-motion: reduce) {
+    .tab { transition:none; }
+    .tab.entering, .tab.leaving { animation:none; }
+    .pop.open, #clear-modal.open, #dl-danger-modal.open { animation:none; }
+  }
   .tab .tfav {
     width:16px; height:16px; flex:0 0 auto; display:flex; align-items:center;
     justify-content:center; color:var(--fg2);
@@ -213,7 +223,10 @@ pub fn ui_html() -> String {
     border-radius:14px; box-shadow:0 12px 32px rgba(0,0,0,.22), 0 2px 8px rgba(0,0,0,.10);
     display:none; z-index:10; color:var(--fg);
   }
-  .pop.open { display:block; }
+  /* Menus and popups ease in when they open (closing stays instant, like Chrome). */
+  @keyframes rc-pop-in { from { opacity:0; transform:translateY(-4px) scale(.98); } }
+  .pop.open { display:block; animation:rc-pop-in .12s cubic-bezier(.2,.8,.2,1); }
+  @keyframes rc-fade-in { from { opacity:0; } }
   #menu-panel { top:86px; right:8px; width:280px; max-height:calc(100vh - 96px); overflow:auto; padding:6px 0; z-index:12; }
   #menu-sub { top:86px; min-width:252px; max-width:300px; max-height:calc(100vh - 96px); overflow:auto; padding:6px 0; z-index:13; }
   .menu-item.has-sub.sub-on { background:var(--hover); }
@@ -225,7 +238,7 @@ pub fn ui_html() -> String {
     position:fixed; inset:0; background:rgba(0,0,0,.44); display:none;
     align-items:center; justify-content:center; z-index:30;
   }
-  #clear-modal.open { display:flex; }
+  #clear-modal.open { display:flex; animation:rc-fade-in .14s ease-out; }
   .cd-card {
     width:min(440px,92vw); background:var(--tb); color:var(--fg); border:1px solid var(--bord);
     border-radius:14px; box-shadow:0 12px 34px rgba(0,0,0,.35); padding:18px 20px;
@@ -561,7 +574,7 @@ pub fn ui_html() -> String {
     position:fixed; inset:0; background:rgba(0,0,0,.42); display:none;
     align-items:center; justify-content:center; z-index:30;
   }
-  #dl-danger-modal.open { display:flex; }
+  #dl-danger-modal.open { display:flex; animation:rc-fade-in .14s ease-out; }
   .dlm-card {
     width:min(420px,90vw); background:var(--tb); color:var(--fg); border:1px solid var(--bord);
     border-radius:14px; box-shadow:0 12px 34px rgba(0,0,0,.35); padding:18px 20px;
@@ -802,6 +815,13 @@ pub fn ui_html() -> String {
   let activeLoading = false;
   let siteDataClearedHost = '';
   let lastActiveTabId = -1;
+  const TAB_ENTER_MS = 180;
+  const TAB_LEAVE_MS = 160;
+  const tabReduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  // Tabs that appear while the window is still starting (session restore) must not animate.
+  const TAB_ANIM_GRACE_MS = 1200;
+  const tabsEntering = new Map();   // tab id -> when its grow animation started
+  const tabGhosts = [];             // closed tabs still shrinking: { el, prevId, start }
   let suppressTabClick = false;
   let tabDrag = null;
   function clearTabDragUI() {
@@ -1416,7 +1436,56 @@ pub fn ui_html() -> String {
     if (pal.ok_bg) root.setProperty('--ok-bg', pal.ok_bg);
     if (pal.ok_fg) root.setProperty('--ok-fg', pal.ok_fg);
   }
+  // The strip is rebuilt on every state sync, so open/close animations are restarted from
+  // wherever they were (negative delay) instead of from the beginning each time.
+  function animateTabChanges(prevEls, prevIds) {
+    const now = performance.now();
+    const tabEls = Array.from(strip.querySelectorAll(':scope > .tab'));
+    const nowIds = new Set(tabEls.map(e => e.dataset.id));
+    const added = tabEls.filter(e => !prevIds.has(e.dataset.id)).length;
+    const removed = prevEls.filter(e => !nowIds.has(e.dataset.id)).length;
+    // Only a single tab opening or a few closing is worth animating; a bulk change (switching
+    // window, restoring a session, expanding a group) should just appear.
+    const animate = !tabReduceMotion.matches && prevEls.length > 0
+      && performance.now() > TAB_ANIM_GRACE_MS && added <= 2 && removed <= 3;
+    if (animate) {
+      for (const el of tabEls) {
+        if (!prevIds.has(el.dataset.id) && !tabsEntering.has(el.dataset.id)) tabsEntering.set(el.dataset.id, now);
+      }
+      let prevId = null;
+      for (const old of prevEls) {
+        const id = old.dataset.id;
+        if (nowIds.has(id)) { prevId = id; continue; }
+        old.classList.remove('active', 'entering');
+        old.style.animationDelay = '';
+        old.classList.add('leaving');
+        const ghost = { el: old, prevId, start: now };
+        tabGhosts.push(ghost);
+        setTimeout(() => {
+          old.remove();
+          const i = tabGhosts.indexOf(ghost);
+          if (i >= 0) tabGhosts.splice(i, 1);
+        }, TAB_LEAVE_MS + 40);
+      }
+    }
+    for (const el of tabEls) {
+      const start = tabsEntering.get(el.dataset.id);
+      if (start === undefined) continue;
+      const elapsed = now - start;
+      if (elapsed >= TAB_ENTER_MS) { tabsEntering.delete(el.dataset.id); continue; }
+      el.classList.add('entering');
+      el.style.animationDelay = (-elapsed) + 'ms';
+    }
+    for (const g of tabGhosts) {
+      const ref = g.prevId == null ? null : strip.querySelector(':scope > .tab[data-id="' + g.prevId + '"]');
+      g.el.style.animationDelay = (-(now - g.start)) + 'ms';
+      if (ref) ref.after(g.el); else strip.prepend(g.el);
+    }
+  }
+
   function renderTabs() {
+    const prevEls = Array.from(strip.querySelectorAll(':scope > .tab:not(.leaving)'));
+    const prevIds = new Set(prevEls.map(e => e.dataset.id));
     strip.innerHTML = '';
     const activeGroup = gkey((state.tabs.find(t => t.id === state.activeId) || {}).group);
     let lastKey = '';
@@ -1434,6 +1503,7 @@ pub fn ui_html() -> String {
       lastKey = !gk ? '' : gk;
     }
     if (lastKey) strip.appendChild(buildChip(lastKey, groupCount));
+    animateTabChanges(prevEls, prevIds);
     updateTabScrollBtns();
     if (state.activeId !== lastActiveTabId) {
       lastActiveTabId = state.activeId;

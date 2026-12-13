@@ -424,6 +424,10 @@ pub struct Settings {
     pub block_third_party_trackers: bool,
     #[serde(default = "default_true")]
     pub block_cookie_banners: bool,
+    /// Download the default adblock lists when they go stale. Off: keep using the saved
+    /// copies (no requests to the list servers), which slowly go out of date.
+    #[serde(default = "default_true")]
+    pub auto_update_filter_lists: bool,
     #[serde(default)]
     pub filter_lists: Vec<FilterListEntry>,
     #[serde(default = "default_sleep_timeout")]
@@ -848,6 +852,7 @@ impl Default for Settings {
             send_gpc: true,
             block_third_party_trackers: true,
             block_cookie_banners: true,
+            auto_update_filter_lists: true,
             filter_lists: Vec::new(),
             sleep_timeout_secs: default_sleep_timeout(),
             sleep_exceptions: Vec::new(),
