@@ -39,7 +39,7 @@
 | Pillar | What Makes `rust-chrome` Different |
 |---|---|
 | **~5.2 MB Portable Binary** | Single `.exe` with zero installer required. Lazy session restore, background `SetMemoryUsageTargetLevel` throttling, **Sleeping Tabs**, and a native Win32 **Task Manager** (`Shift+Esc`) keep RAM usage lean. |
-| **Privacy-First by Default** | Built-in hosts/ABP adblocker, **Auto-Hide Cookie & GDPR Banners**, **DNS-over-HTTPS** (`Cloudflare 1.1.1.1` / `Google` / `Quad9`), `Sec-GPC: 1`, `DNT: 1`, **Windows DPAPI** encrypted password vault, and strict origin-isolated `rustchrome://*` IPC. |
+| **Privacy-First by Default** | Powered by Brave's `adblock-rust` engine (uBlock Origin, EasyList, EasyPrivacy, YouTube `##+js` scriptlets, `$redirect=`, and procedural cosmetic filters), **Auto-Hide Cookie & GDPR Banners**, **DNS-over-HTTPS** (`Cloudflare 1.1.1.1` / `Google` / `Quad9`), `Sec-GPC: 1`, `DNT: 1`, **Windows DPAPI** encrypted password vault, and strict origin-isolated `rustchrome://*` IPC. |
 | **Power-User Workspace** | Frameless **Tabs-in-Titlebar** (Win11 DWM rounded frame), **Tab Tear-Off** across windows, **Live Hover Thumbnails**, resizable **Split View**, **Lightweight Workspaces (*Spaces*)**, **Side Panel**, and standalone **PWA App Mode** (`--app=<url>`). |
 | **Chrome Extension Bridge** | Install unpacked folders, `.crx` (CRX2/CRX3) / `.zip` packages, or Chrome Web Store URLs/IDs. Supports toolbar pinning, **auto-sizing popups**, and `chrome.tabs` / `windows` / `cookies` / `storage` / `runtime` APIs. |
 | **Native Windows Integration** | **`ITaskbarList3` download progress** on the taskbar icon, **Windows Jump List** quick tasks, **Startup Profile Picker** for multi-profile setups, and 1-click **Default Browser** (`http`/`https`) registration. |
@@ -69,16 +69,16 @@
 ## Features
 
 ### Tabs, Windows & Layout
-- **Tabs-in-Titlebar & Multi-Window**: Frameless Win11 DWM rounded frame with native caption controls, tab tear-off drag across windows, live tab hover thumbnail previews, and **Guest Mode**.
+- **Tabs-in-Titlebar & Multi-Window**: Frameless Win11 DWM rounded frame with flicker-free startup, native caption controls, smooth tab/menu/popup animations (`prefers-reduced-motion` aware), tab tear-off drag across windows, live tab hover thumbnail previews, and **Guest Mode**.
 - **Horizontal & Vertical Tabs**: Drag-and-drop tab reordering, pinned tabs, audio/mute indicators, **Workspaces (*Spaces*)**, tab search & command palette (`Ctrl+Shift+A` / `Ctrl+K`), **Close duplicate tabs**, and collapsible left sidebar mode.
-- **Tab Groups & Side Panel**: Color-coded collapsible tab groups, **Saved Tab Groups** on the Bookmarks Bar, and a Chrome-style **Side Panel** (Reading List, Bookmarks, History).
+- **Tab Groups, Side Panel & Customization**: Color-coded collapsible tab groups, **Saved Tab Groups** on the Bookmarks Bar, New Tab wallpaper & per-component color customization, and a Chrome-style **Side Panel** (Reading List, Bookmarks, History with site favicons).
 - **Split View & PWA Mode**: Side-by-side resizable split panes (`ColResize` drag divider) and standalone PWA app windows (*"Install page as app…"* / `--app=<url>`).
 - **Sleeping Tabs (Memory Saver)**: Automatically releases background WebView2 renderer processes after configurable inactivity with site allowlisting and a live **Task Manager** (`Shift+Esc`).
 
 ### Privacy, Passwords & Security
 - **Origin-Isolated Internal Pages (`rustchrome://`)**: Strict IPC origin separation in `cmd.rs` — external websites cannot invoke privileged browser commands, and `chrome-extension://` origins are restricted to extension bridge calls and popup auto-sizing only.
 - **Threat & Phishing Protection**: Brand-imitation / lookalike domain heuristics, punycode detection, raw IP warnings, insecure HTTP form alerts, **Safety Check** (`rustchrome://settings#sec-safety`), and isolated `rustchrome://warning` interstitials.
-- **Privacy Shield (`adblock.rs`)**: Subresource request filtering (built-in rules + custom hosts/ABP filter list imports), **Auto-Hide Cookie & GDPR Banners**, per-site pause toggle, strict third-party tracker blocking, `DNT: 1`, and `Sec-GPC: 1`.
+- **Privacy Shield (`adblock.rs`, `brave_engine.rs`)**: Brave `adblock-rust` engine + fast host-set filtering, uBlock Origin / EasyList / EasyPrivacy filter lists with manual *Update now* & auto-update toggle, YouTube `##+js` scriptlet injection, `$redirect=` 200 replacements, procedural cosmetic filters (`procedural.js`), **Auto-Hide Cookie & GDPR Banners**, per-site pause toggle, strict third-party tracker blocking, `DNT: 1`, and `Sec-GPC: 1`.
 - **Built-in Password Manager & Address Autofill (`passwords.rs`)**: Windows DPAPI encrypted vault (`passwords.vault`), origin-scoped login & address autofill, password audit, and Chrome Passwords CSV import/export.
 - **Site Permissions & Per-Site Zoom**: Per-origin controls for Location, Camera, Microphone, Notifications, Clipboard, Motion, JavaScript, Pop-ups, Images, Sound, and persistent per-site zoom map.
 
@@ -109,7 +109,7 @@
 | `rustchrome://settings` | Appearance, Privacy Shield, DoH, Default Browser, Zoom & Safety Check |
 | `rustchrome://passwords` | DPAPI Password Manager, audit & Chrome CSV import/export |
 | `rustchrome://extensions` | Extension manager, `.crx`/Web Store installer & toolbar pinning |
-| `rustchrome://history` | Browsing history (*By date* & *By group*) + recently closed tabs/groups |
+| `rustchrome://history` | Browsing history with site favicons (*By date* & collapsible *By group*) + recently closed tabs/groups |
 | `rustchrome://bookmarks` | Bookmark manager with folders & Netscape HTML import/export |
 | `rustchrome://downloads` | Download manager with progress, safety prompts & file actions |
 | `rustchrome://tasks` | Live Task Manager showing WebView2 & subprocess RAM usage |
@@ -162,7 +162,9 @@
 | `src/extensions.rs` | Chrome extension discovery, CRX2/CRX3 unpacker, manifest/i18n parser, per-extension storage & action bridge |
 | `src/passwords.rs` | Windows DPAPI encrypted password vault, address autofill scripts, Chrome CSV import/export |
 | `src/win_integration.rs` | Win32 `ITaskbarList3` download progress, Jump List, Default Browser protocol registration & CLI options |
-| `src/adblock.rs` | Host & ABP subresource filter engine, cosmetic & cookie-banner hiding, Global Privacy Control |
+| `src/adblock.rs` | Unified `FilterEngine` routing hosts to fast sets and complex rules to Brave's engine, plus cosmetic/GPC scripts |
+| `src/brave_engine.rs` | Brave `adblock-rust` wrapper with uBlock Origin/EasyList/EasyPrivacy, `##+js` scriptlets, `$redirect=`, and procedural filters |
+| `src/procedural.js` | In-page procedural cosmetic filter runner (`:has-text`, `:upward`, `:remove`, `:style`) |
 | `src/storage.rs` | Atomic per-profile JSON persistence, workspaces, custom shortcuts, history buckets, bookmarks, DoH & session state |
 | `src/theme.rs` | Material You light/dark/incognito palette generation and Win32 DWM colors |
 | `src/chrome_sync.rs` | Safe local import from installed Google Chrome profiles |
